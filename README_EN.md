@@ -1,7 +1,7 @@
 # Fuxi v2.0 — A-Share Factor Research Closed Loop
 
-> **Product version**: **v2.0.0** (aligned with the product name, defined 2026-10-18) | **Kernel version**: 2.0.0 (`fuxi_v1/__init__.py::__version__`)
-> **Engineering ledger**: v0.7.218 (`data/version_registry.json`, 219 batch entries)
+> **Product version**: **v2.3.0** (aligned with the product name, defined 2026-10-30) | **Kernel version**: 2.3.0 (`fuxi_v1/__init__.py::__version__`)
+> **Engineering ledger**: v0.7.227 (`data/version_registry.json`, 228 batch entries)
 > **Language**: Python 3.10+ | **Backtest platform**: JoinQuant (manual upload / raw-result hand-back)
 > Chinese version: [README.md](README.md) | Architecture: [ARCHITECTURE.md](ARCHITECTURE.md)
 
@@ -65,13 +65,13 @@ Three non-negotiable principles:
 
 | Coordinate | Meaning | Carrier |
 |---|---|---|
-| **v2.0.0** | **Product version = kernel version** (aligned, 2026-10-18) | `fuxi_v1/__init__.py` · `VERSION` |
+| **v2.3.0** | **Product version = kernel version** (aligned, 2026-10-30) | `fuxi_v1/__init__.py` · `VERSION` |
 | v2.0 | Product release architecture: the complete system described here | `ARCHITECTURE.md` |
-| v0.7.x | Engineering iteration ledger (per-batch proposals), currently v0.7.218 | `data/version_registry.json` |
+| v0.7.x | Engineering iteration ledger (per-batch proposals), currently v0.7.227 | `data/version_registry.json` |
 
-> The version number is now **2.0.0**, aligned with the product name v2.0 (`__version__` moved straight
+> The version number is now **2.3.0**, aligned with the product name v2.0 (`__version__` moved straight
 > from `1.0.0-rc12` to `2.0.0`, with no stale value left behind).
-> Seeing `v0.7.218` does **not** mean the system is still on the v0.7 architecture: v0.7.x is an
+> Seeing `v0.7.227` does **not** mean the system is still on the v0.7 architecture: v0.7.x is an
 > **engineering batch number**, not the product version. Both are recorded in parallel by design.
 
 ---
@@ -361,8 +361,8 @@ For a 1125-section research window, `max_trials` 80 gives t=3.42 and min detecta
 
 This section only states readings that have been actually checked:
 
-- **v2.0 is defined** (2026-10-18) and the E-gate research main path is usable; the engineering
-  ledger is registered up to v0.7.218.
+- **v2.3 is defined** (2026-10-30) and the E-gate research main path is usable; the engineering
+  ledger is registered up to v0.7.227.
 - **The G channel (G0 legality precheck / G1 diagnostic routing / G2 account seats) is still in
   shadow validation** (P5 shadow). It writes facts only and takes part in no decision, which is
   why it is excluded from the `ARCHITECTURE.md` main path.

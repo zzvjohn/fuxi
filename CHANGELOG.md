@@ -17,6 +17,11 @@
   （去掉 50/50 混合动量），与 JQ 导出 dense rank 一致。
 - **纯因子组合收益快照**：E3 metrics 加 `candidate_pure_factor_total_return`，用于早期识别
   IC 双达标但账户亏钱的因子（诊断 IC 与账户收益断层）。
+- **因子频次/半衰期对齐（C2/P4）**：`factor_frequency.py` 频次属性读取器（读
+  `preferred_horizon/segment/half_life_days/ic_decay_lambda/ic_h1..h20`，供多因子合成按 name 查频次）
+  + `horizon_adapt.py` 调仓频次适配（候选过 h=5 录取后扫描 h∈{20,10} 取最大仍过录取的频次重生成
+  JQ standalone，h=5 兜底；硬规则 `preferred_horizon` = 配对增量显著 + 最大频次，非最大绝对收益；
+  含 `FORCED_H5_CANDIDATES` 半衰期对齐修正，P-20261027-016 强制 947ecf5c 回 h5）。
 
 ### Changed
 - **E2 冗余灰色区**：`0.5 ≤ corr < 0.7` 时 `pool_redundancy` 返回 `economic_overlap_required`，
