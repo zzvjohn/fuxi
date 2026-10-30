@@ -36,6 +36,7 @@ DOMAIN_KNOWN_KNOBS = {
     "FUXI_V1_GEN_EXPAND": "legacy",       # campaign.py:572 / search.py:121
     "FUXI_V1_P5_SHADOW": "on",            # campaign.py:576 / landing_shadow.py (P5, v0.7.186翻on)
     "FUXI_V1_SCORE_REF_KEY": "on",        # campaign.py:578 / dsl.py (P5.1, v0.7.186翻on)
+    "FUXI_V1_HORIZON_ADAPT": "on",        # campaign.py:580 / horizon_adapt.py (P6, 频率适配，2026-10-27翻on)
 }
 
 SECRET_MARKERS = ("API_KEY", "TOKEN", "SECRET", "PASSWORD", "PASSWD", "PRIVATE_KEY")

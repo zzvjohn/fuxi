@@ -121,11 +121,30 @@ class FullMarketSupportTests(unittest.TestCase):
                 cs.close();cl.close();market.close()
 
     def test_unsupported_venue_preserved_and_never_granted(self):
-        ir={'ir_hash':'frozen','decisions':[{'scores':{'830001.BJ':1.0,'600000.XSHG':2.0}}]}
-        script,result=diagnostic_jq(ir,{}, {'jq_candidate_allowed':False,'receipt_id':None},None)
-        self.assertEqual(result['unsupported_instruments'],['830001.BJ'])
-        self.assertEqual(result['research_members_removed'],0)
-        self.assertFalse(result['backtest_orders_allowed']);compile(script,'jq_strategy.py','exec')
+        # P-20261029: 未录取因子也剥离北交所导出可上传的对账脚本，但绝不下单
+        # （backtest_orders_allowed=False），研究 IR 绑定经 universe_adapter 保留。
+        from fuxi_v1.portfolio import compile_strategy,strategy_spec
+        with scratch_directory() as root:
+            cs,ns,cl,nl,market=fixture(root)
+            try:
+                scores=evaluate_ast({'field':'close'},cs)
+                ir=compile_strategy(strategy_spec('reject_fixture',top_n=2,max_weight=.5),
+                                    scores,cs,digest(market['execution']))
+                first=ir['decisions'][0]
+                first['scores']={**first['scores'],'830001.BJ':1.0}
+                first['universe']=list(first['universe'])+['830001.BJ']
+                ir['ir_hash']=digest({k:v for k,v in ir.items() if k!='ir_hash'})
+                script,result=diagnostic_jq(ir,market,{'jq_candidate_allowed':False,'receipt_id':None},None)
+                adapter=result['universe_adapter']
+                self.assertEqual(adapter['unsupported_instruments'],['830001.BJ'])
+                self.assertEqual(adapter['research_members_removed'],1)
+                self.assertEqual(adapter['research_ir_hash'],ir['ir_hash'])
+                self.assertFalse(result['backtest_orders_allowed'])
+                self.assertTrue(result['research_reject_independent_recheck'])
+                self.assertEqual(result['purpose'],'strategy_diagnostic')
+                self.assertNotIn(b'830001.BJ',script)
+                compile(script,'jq_strategy.py','exec')
+            finally:cs.close();cl.close();market.close()
 
     def test_qualified_ir_gets_explicit_jq_universe_adapter(self):
         from fuxi_v1.evidence import EvidenceStore

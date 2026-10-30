@@ -209,7 +209,10 @@ class PortfolioExecutionTests(unittest.TestCase):
 
     def test_JQ_compiler_targets_match_without_trading_permission(self):
         ir=self.ir()
-        script,meta=compile_jq_strategy(ir,self.payload["market"])
+        # RUNTIME 的 _signal_scores 硬依赖 FROZEN["factor_ranks"]（P-001 纯因子 dense
+        # rank），须显式传入纯因子截面；否则 frozen 缺 factor_ranks 导致 rebalance 时
+        # KeyError。self.scores 即纯因子 rank(return(close,5))，与 decisions.scores 同口径。
+        script,meta=compile_jq_strategy(ir,self.payload["market"],factor_scores=self.scores)
         namespace={}
         exec(compile(script,"jq_strategy.py","exec"),namespace)
         count=0
@@ -220,6 +223,24 @@ class PortfolioExecutionTests(unittest.TestCase):
         self.assertGreater(count,0)
         self.assertFalse(meta["backtest_orders_allowed"])
         self.assertNotIn("order",namespace)
+
+    def test_JQ_compiler_falls_back_to_decisions_scores_when_factor_scores_omitted(self):
+        ir=self.ir()
+        # P-20261030: 不传 factor_scores 时，compile_jq_strategy 应从 decisions.scores 回退
+        # 生成 factor_ranks（落地 1 后 decisions.scores 即纯因子，与 factor_scores 同口径），
+        # frozen 不缺因子信号，RUNTIME 选股不 KeyError，且结果与显式传入 factor_scores 一致。
+        script,meta=compile_jq_strategy(ir,self.payload["market"])
+        namespace={}
+        exec(compile(script,"jq_strategy.py","exec"),namespace)
+        self.assertEqual(meta["factor_ranks_origin"],"fallback_from_decisions")
+        self.assertIn("factor_ranks",namespace["FROZEN"])
+        count=0
+        for row in ir["decisions"]:
+            self.assertEqual(namespace["planned_targets"](row["signal_session"]),
+                             target_weights(row["scores"],ir["strategy"]))
+            count+=1
+        self.assertGreater(count,0)
+        self.assertFalse(meta["backtest_orders_allowed"])
 
     def test_parity_requires_nonzero_same_keys_and_each_account_field(self):
         with self.assertRaises(ContractError): reconcile_rows([],[],["nav"])

@@ -217,6 +217,13 @@ def _semantic_redundancy_note(candidate_ast, pool_ast):
             "pool_family": pool_spec.family, "redundancy_semantic": same}
 
 
+# 2026-10-30 (落地2): 秩相关阈值 0.7 以下的"灰色区"（0.5~0.7）曾被经济冗余漏网
+# （A/B 实测 0.619/0.655 两对 short_reversal 因子双双录取）。降到 0.7 以下不再直接
+# pass，而是标记 economic_overlap_required，交由 E3 账户层做「经济账户重叠 + 双向
+# 增量」的第二道判定。灰色区下界取 0.5：低于 0.5 的秩相关不足以构成经济重叠嫌疑。
+ECONOMIC_OVERLAP_GRAY = 0.5
+
+
 def pool_redundancy(scores, pool_scores, snapshot, labels, clock, start, end, request, *, corr_threshold=0.7, candidate_ast=None):
     """E2 pool-redundancy gate: reject candidates that duplicate an admitted factor.
 
@@ -235,6 +242,13 @@ def pool_redundancy(scores, pool_scores, snapshot, labels, clock, start, end, re
     be strictly weaker (its series is a sub-unit-shrunk copy of the residual
     series). Rejecting therefore fires only for genuine duplicates that add no
     orthogonal alpha.
+
+    The ``economic_overlap_required`` flag (grey zone, 0.5 <= max_corr <
+    corr_threshold) requests a second, *economic* redundancy check in the caller:
+    a rank correlation below the hard threshold can still be economically
+    redundant (two different wrappings of the same signal), so the caller runs a
+    paired account increment against the matched control and rejects when the
+    candidate adds no independent economic return.
     """
     if not pool_scores:
         return {"decision": "pass", "reject_class": None, "reason_code": "empty_pool_no_reference",
@@ -256,14 +270,17 @@ def pool_redundancy(scores, pool_scores, snapshot, labels, clock, start, end, re
     semantic = (_semantic_redundancy_note(candidate_ast, best.get("canonical_ast"))
                 if candidate_ast is not None else None)
     if max_corr < corr_threshold:
+        # 落地2：灰色区（0.5~0.7）秩相关不足以定性，但可能经济冗余，交由调用方
+        # 在 E3 账户层做「经济账户重叠 + 双向增量」第二道判定。
         return {"decision": "pass", "reject_class": None, "reason_code": "independent_of_pool",
-                "pool_size": len(pool_scores), "max_corr": max_corr, "corr_threshold": corr_threshold}
+                "pool_size": len(pool_scores), "max_corr": max_corr, "corr_threshold": corr_threshold,
+                "economic_overlap_required": max_corr >= ECONOMIC_OVERLAP_GRAY}
     residual_ic = residual_rank_ic(scores, best["scores"], snapshot, labels, clock, start, end)
     if not residual_ic:
         return {"decision": "reject", "reject_class": "redundancy",
                 "reason_code": "redundant_no_residual_support", "redundant_with": best["candidate_id"],
                 "pool_size": len(pool_scores), "max_corr": max_corr, "corr_threshold": corr_threshold,
-                "semantic_redundancy": semantic}
+                "economic_overlap_required": False, "semantic_redundancy": semantic}
     from .research_protocol import inference
     interval = inference(residual_ic, request, 20261018)
     if interval["status"] == "valid" and interval["lower"] > 0:
@@ -274,11 +291,13 @@ def pool_redundancy(scores, pool_scores, snapshot, labels, clock, start, end, re
         return {"decision": "pass", "reject_class": None,
                 "reason_code": "high_corr_but_independent_residual_alpha", "redundant_with": best["candidate_id"],
                 "pool_size": len(pool_scores), "max_corr": max_corr, "residual_alpha": interval,
-                "corr_threshold": corr_threshold, "semantic_redundancy": semantic}
+                "corr_threshold": corr_threshold, "economic_overlap_required": False,
+                "semantic_redundancy": semantic}
     return {"decision": "reject", "reject_class": "redundancy",
             "reason_code": "redundant_with_pool_factor", "redundant_with": best["candidate_id"],
             "pool_size": len(pool_scores), "max_corr": max_corr, "residual_alpha": interval,
-            "corr_threshold": corr_threshold, "semantic_redundancy": semantic}
+            "corr_threshold": corr_threshold, "economic_overlap_required": False,
+            "semantic_redundancy": semantic}
 
 
 def _output_type_note(candidate):
@@ -298,6 +317,12 @@ def _output_type_note(candidate):
         "horizon": spec.horizon, "shape": spec.shape, "direction": spec.direction,
         "soft_violations": [v.code for v in type_violations if v.severity == "soft"],
     }
+
+
+def _account_total_return(account):
+    """纯因子账户总收益（落地4：E1 IC 与 E3 账户之间的断层诊断用）。"""
+    perf = performance(account["daily"]) if account.get("daily") and account.get("eval_status") == "valid" else None
+    return perf["total_return"] if perf else None
 
 
 def evaluate_candidate(candidate, scores, baseline_scores, snapshot, labels, market, policy, clock, *, top_n=6, baseline_cache=None, pool_scores=(), industry_map=None, regime_by_session=None, cap_by_session=None):
@@ -363,6 +388,10 @@ def evaluate_candidate(candidate, scores, baseline_scores, snapshot, labels, mar
                                        industry_map=industry_map, regime_by_session=regime_by_session,
                                        cap_by_session=cap_by_session)
     factor_notes["monotonicity"] = monotonicity  # note-only 形状诊断，与 regime/cap/industry 并列
+    # 落地3：裸字段水平暴露标注（raw field leaf = size/价格暴露，非可交易 alpha）。
+    # note-only 诊断，录取门控在 acceptance 层（raw_level_exposure_cannot_grant_alpha）。
+    from .e3_baseline import raw_level_exposure
+    factor_notes["raw_level_exposure"] = raw_level_exposure(candidate["canonical_ast"])
     # P2 类型信息上浮（C8 治理）：output_type 段（note-only，不改 decision）。
     output_type = _output_type_note(candidate)
     if output_type is not None:
@@ -387,39 +416,96 @@ def evaluate_candidate(candidate, scores, baseline_scores, snapshot, labels, mar
         e2 = evaluation("E2", "data_insufficient", "independence_zero_pairs", diagnostics={"error": str(exc)})
     spec = strategy_spec(candidate["candidate_id"], top_n=top_n, max_weight=min(1., 1/top_n),
                          rebalance_sessions=labels.payload["label_spec"]["horizon_sessions"])
-    baseline_spec = dict(spec, candidate_id="frozen_baseline_"+digest(baseline_scores))
-    blended = mix_scores(baseline_scores, scores, .5)
-    ir = compile_strategy(spec, blended, snapshot, digest(market["execution"]))
-    baseline_ir = compile_strategy(baseline_spec, baseline_scores, snapshot, digest(market["execution"]))
-    def baseline_run(cost=1.,capacity=1.):
-        key=digest([baseline_ir['ir_hash'],market['market_hash'],start,end,cost,capacity])
-        if baseline_cache is not None and key in baseline_cache:return baseline_cache[key]
-        value=run_account(baseline_ir,market,start=start,end=end,cost_multiplier=cost,participation_multiplier=capacity)
-        if baseline_cache is not None:baseline_cache[key]=value
-        return value
+    # 落地1：候选账户改为纯因子账户（不再 50/50 混合病态动量 straw-man），与 JQ
+    # 导出口径一致（JQ 只内嵌纯因子 dense rank）。
+    ir = compile_strategy(spec, scores, snapshot, digest(market["execution"]))
     candidate_account = run_account(ir, market, start=start, end=end)
-    baseline_account = baseline_run()
+
+    from .e3_baseline import (candidate_archetype, matched_control_scores,
+                              null_distribution_returns, null_floor_pass, null_percentile)
+    archetype = candidate_archetype(candidate)
+    control_scores = matched_control_scores(pool_scores, archetype)
     # 2026-10-19: certified historical runs also require absolute excess (CSI300 +
     # CSI500) whenever the candidate's absolute return is non-positive. Synthetic and
     # uncertified fixtures keep the historical paired-only decision.
     enforce_excess = (snapshot.payload.get("exposure") != "synthetic"
                       and bool(market.get("event_coverage_certified"))
                       and bool(market.get("tradability_certified")))
-    e3 = paired_accounts(candidate_account, baseline_account, request,
-                         enforce_absolute_excess=enforce_excess)
+
+    def baseline_run(cost=1., capacity=1.):
+        key = digest([baseline_ir['ir_hash'], market['market_hash'], start, end, cost, capacity])
+        if baseline_cache is not None and key in baseline_cache:
+            return baseline_cache[key]
+        value = run_account(baseline_ir, market, start=start, end=end,
+                            cost_multiplier=cost, participation_multiplier=capacity)
+        if baseline_cache is not None:
+            baseline_cache[key] = value
+        return value
+
+    if control_scores is not None:
+        # Tier1：同 archetype 已录取因子匹配控制（主基线）。
+        control_spec = dict(spec, candidate_id="matched_control_" + archetype)
+        baseline_ir = compile_strategy(control_spec, control_scores, snapshot, digest(market["execution"]))
+        baseline_account = run_account(baseline_ir, market, start=start, end=end)
+        e3 = paired_accounts(candidate_account, baseline_account, request,
+                             enforce_absolute_excess=enforce_excess)
+        e3["metrics"]["baseline_kind"] = "same_archetype_matched_control"
+        e3["metrics"]["matched_control_archetype"] = archetype
+    else:
+        # Tier2：空 archetype → 随机零分布分位（无偏 placebo 参照）。
+        null_returns = null_distribution_returns(snapshot, market, request, top_n=top_n,
+                                                 rebalance_sessions=spec["rebalance_sessions"])
+        cand_total = _account_total_return(candidate_account)
+        floor_ok, floor_reason = null_floor_pass(cand_total, null_returns)
+        from .benchmarks import absolute_excess, excess_gate
+        excess = absolute_excess(candidate_account["daily"]) if enforce_excess else None
+        gate_ok, gate_reason = (excess_gate(excess, cand_total) if enforce_excess
+                                else (True, "excess_not_enforced"))
+        passed = floor_ok and gate_ok
+        if not floor_ok:
+            reason = floor_reason
+        elif not gate_ok:
+            reason = gate_reason
+        else:
+            reason = "null_distribution_and_absolute_excess"
+        e3 = evaluation("E3", "valid", reason, decision="pass" if passed else "reject",
+                        reject_class=None if passed else "economic", scope="account",
+                        metrics={"baseline_kind": "random_null_distribution",
+                                 "null_distribution": {"returns": null_returns,
+                                                       "candidate_total_return": cand_total,
+                                                       "percentile": null_percentile(cand_total, null_returns)},
+                                 "absolute_excess": excess,
+                                 "absolute_excess_gate": {"passed": gate_ok, "reason": gate_reason}},
+                        n_pairs=len(null_returns))
+        # 返回结构需非空 baseline_ir/baseline_account：回退全局动量并显式标记 fallback。
+        baseline_spec = dict(spec, candidate_id="frozen_baseline_" + digest(baseline_scores))
+        baseline_ir = compile_strategy(baseline_spec, baseline_scores, snapshot, digest(market["execution"]))
+        baseline_account = run_account(baseline_ir, market, start=start, end=end)
+        e3["metrics"]["baseline_fallback"] = "legacy_momentum_straw_man"
+
+    # 落地4：纯因子组合收益快照（E1 IC 与 E3 账户之间的断层诊断）。
+    e3["metrics"]["candidate_pure_factor_total_return"] = _account_total_return(candidate_account)
+
     if snapshot.payload["exposure"] == "synthetic":
         e3["economic_reward_eligible"] = False
         e3["evidence_scope"] = "diagnostic"
         e3["decision"], e3["reject_class"] = "not_applicable", None
         e3["reason_code"] = "synthetic_account_engineering_only"
-    # E2 increment needs both matched cross-sections AND identified portfolio ablation.
-    # The E2 decision is already set by pool_redundancy above; the ablation below only
-    # enriches diagnostics and never overwrites the decision.
-    e2_decision_set = e2.get("decision")
-    if e2["eval_status"] == "valid" and e3["eval_status"] == "valid" and e2_decision_set is None:
-        passed = e3["decision"] == "pass"
-        e2.update(decision="pass" if passed else "reject", reject_class=None if passed else "redundancy",
-                  reason_code="paired_add_one_feature_increment_and_ablation")
+    # 落地2：灰色区（0.5~0.7）经济账户重叠第二道判定。Tier1 时 E3 的配对增量正是
+    # 「候选 vs 同 archetype 匹配控制」的经济增量；若增量不显著，候选只是同信号的
+    # 另一包装，经济冗余 → E2 reject（堵 0.619/0.655 的秩相关漏网）。
+    redundancy = e2.get("diagnostics", {}).get("pool_redundancy", {})
+    if redundancy.get("economic_overlap_required") and e3["eval_status"] == "valid" and e3["decision"] != "not_applicable":
+        inc = e3.get("metrics", {}).get("paired_increment") or {}
+        if control_scores is not None and inc.get("status") == "valid" and (inc.get("lower") is None or inc.get("lower") <= 0):
+            e2.update(decision="reject", reject_class="redundancy",
+                      reason_code="economic_account_overlap_no_increment")
+            e2["diagnostics"]["economic_overlap"] = {"decision": "reject",
+                                                     "reason_code": "economic_account_overlap_no_increment",
+                                                     "paired_increment": inc}
+        else:
+            e2["diagnostics"]["economic_overlap"] = {"decision": "pass",
+                                                     "reason_code": "economic_increment_present_or_not_applicable"}
     ablations = []
     ast = candidate["canonical_ast"]
     # Multi-field candidates must expose each individually computable child channel.
@@ -433,8 +519,9 @@ def evaluate_candidate(candidate, scores, baseline_scores, snapshot, labels, mar
                                            snapshot, labels, DEFAULT_POLICY, clock)
                 ablations.append({"child_index": index, "ast": child, "fields":channel["fields"], "evaluation": result,
                                   "paired_against_full": paired_scores(scores, child_scores, start, end)})
+                # 落地1：单通道剥离账户也走纯因子（不再 50/50 混合动量），与候选纯因子账户同口径。
                 ablated_ir = compile_strategy(dict(spec,candidate_id=candidate["candidate_id"]+":channel:"+str(index)),
-                      mix_scores(baseline_scores,child_scores,.5),snapshot,digest(market["execution"]))
+                      child_scores,snapshot,digest(market["execution"]))
                 ablated_account = run_account(ablated_ir,market,start=start,end=end)
                 ablations[-1]["full_vs_channel_account"] = paired_accounts(candidate_account,ablated_account,request)
             except ValueError as exc:

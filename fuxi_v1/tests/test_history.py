@@ -200,7 +200,10 @@ class HistoryTests(unittest.TestCase):
         policy={'request':request,'minimum_effective_sections':2,'policy_hash':'test'};cache={}
         a=evaluate_candidate(candidate,scores,baseline,s,labels,p['market'],policy,p['research_clock'],baseline_cache=cache)
         b=evaluate_candidate(candidate,scores,baseline,s,labels,p['market'],policy,p['research_clock'],baseline_cache=cache)
-        self.assertEqual(a,b);self.assertEqual(len(cache),3)
+        # 落地1 后主 baseline 改为 matched-control / null-fallback 直接 run_account（不入
+        # baseline_cache），仅 stress 循环的 double_cost / reduced_capacity 两档走
+        # baseline_run 写缓存，故 cache 由 3 降为 2。核心契约（两次调用 readout 一致）不变。
+        self.assertEqual(a,b);self.assertEqual(len(cache),2)
 
 
 if __name__=='__main__':unittest.main()

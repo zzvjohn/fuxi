@@ -10,6 +10,12 @@ to poison the campaign permanently (``campaigns.status='budget_overrun'``).
 in ~410-440s, which sits at the edge of the 420s window; 600s gives ~160-190s
 of headroom. FIXED_OVERHEAD_SECONDS stays 420 (independent one-time settle buffer).
 
+2026-10-28 (user-authorized): raised again to 800s after the round-18 halt at
+691.6s/700.1s/784.71s against the 612s tolerance. The fixed arm evaluates a
+jq_eligible fixed_template candidate through E0-E4 plus JQ bundle generation in
+~690-785s, which sits beyond the 600s window; 800s gives ~115-125s of headroom
+(2% tolerance admits up to 816s). FIXED_OVERHEAD_SECONDS stays 420.
+
 Two numbers must stay consistent wherever they are consumed:
   * ``worker_timeout_seconds()`` — the actual per-attempt wall clock;
   * ``budget_units(rounds, candidates)`` — the reservation the campaign freezes.
@@ -20,7 +26,7 @@ campaign still stops when cumulative spend exceeds ``budget_units``.
 """
 import os
 
-DEFAULT_WORKER_TIMEOUT_SECONDS = 600
+DEFAULT_WORKER_TIMEOUT_SECONDS = 800
 MIN_WORKER_TIMEOUT_SECONDS = 120
 FIXED_OVERHEAD_SECONDS = 420
 OVERRUN_TOLERANCE = 0.02

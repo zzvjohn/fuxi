@@ -125,6 +125,10 @@ def dividend_terms(records,sessions):
             except (ValueError,TypeError):return None
         record,pay,ann=iso(r.get('record_date')),iso(r.get('pay_date')),iso(r.get('imp_ann_date'))
         shares,gross=number('stk_div'),number('cash_div_tax')
+        # P-20261028-缺口③: snap vendor float noise (0.3999993->0.4, 0.1699997->0.17)
+        # so clean 送转/派息 terms don't multiply into spurious fractional shares.
+        from .action_evidence import snap_vendor_ratio
+        shares,gross=snap_vendor_ratio(shares,2),snap_vendor_ratio(gross,3)
         periods=defaultdict(dict)
         for c,item in unique.values():periods[iso(item.get('end_date'))][digest(c)]=item
         components=[next(iter(group.values())) for group in periods.values()]

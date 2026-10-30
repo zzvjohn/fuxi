@@ -28,6 +28,11 @@ class AcceptanceService:
             blockers.append('posthoc_universe_exclusion_requires_unbiased_revalidation')
         if any(e.get('diagnostics',{}).get('tail_resolution_adequate') is False for e in stages):
             blockers.append('bootstrap_tail_resolution_inadequate')
+        # 落地3 (2026-10-30)：裸字段水平暴露（raw field leaf）是 size/价格暴露，不是
+        # 可交易 alpha，不得授予 JQ 候选资格。诊断标注在 evaluate_candidate 的
+        # factor_notes.raw_level_exposure，此处升为硬 blocker。
+        if result.get("factor_notes", {}).get("raw_level_exposure") is True:
+            blockers.append("raw_level_exposure_cannot_grant_alpha")
         # Investment-level data assurance no longer gates JQ candidacy. A research-level
         # factor that passes E0-E4 earns JQ backtest candidacy on scientific merit alone;
         # the independent data contract is deferred to the live/QMT signal stage, where the

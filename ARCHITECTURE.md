@@ -484,6 +484,7 @@ data/
 | **v2.0** | 2026-10-18 | 产品定版：快照 hash 抽样修复、GA 默认 on、M1/M2 提速 3.2x、E1 通过率 22–25% |
 | **v2.1** | 2026-10-20 | 慢循环落地 + E1 单调性/适用性/regime/市值分段 + 预算提速 |
 | **v2.2** | 2026-10-21 | 量纲语法系统（types_core）+ GFlowNet 生产臂（第 6 臂）+ factor_mining 旁挂库 |
+| **v2.3** | 2026-10-30 | E3 三层基线（同 archetype 匹配控制 + 随机零分布）+ 裸字段拦截 + JQ 导出修复（collections.Mapping / factor_ranks） |
 
 详细工程批次见 `CHANGELOG.md` 与 `data/version_registry.json`。
 

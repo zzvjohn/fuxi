@@ -935,6 +935,11 @@ def run_campaign(input_path, output_root, *, rounds=5, candidates_per_round=3, m
     require(p5_shadow in {"off", "on"}, "unknown p5 shadow mode")
     score_ref_key = os.environ.get("FUXI_V1_SCORE_REF_KEY", "on")
     require(score_ref_key in {"off", "on"}, "unknown score ref key mode")
+    # P6 (v2.0 horizon adaptation): candidate-level rebalance-frequency scan.
+    # Default on (2026-10-27 flipped after full acceptance); explicit off
+    # restores the bit-identical historical h5 path.
+    horizon_adapt = os.environ.get("FUXI_V1_HORIZON_ADAPT", "on")
+    require(horizon_adapt in {"off", "on"}, "unknown horizon adapt mode")
     payload = load_json(input_path)
     require(payload["schema_version"] == "fuxi.campaign_input.1", "campaign input schema required")
     require(payload["snapshot"]["exposure"] != "forward_sealed", "protected data cannot enter research campaign")
@@ -1037,6 +1042,7 @@ def run_campaign(input_path, output_root, *, rounds=5, candidates_per_round=3, m
         config["gen_expand"] = gen_expand
         config["p5_shadow"] = p5_shadow
         config["score_ref_key"] = score_ref_key
+        config["horizon_adapt"] = horizon_adapt
         if existing:
             existing_config = json.loads(existing[0])
             require(existing_config.get("scheduler_policy", "legacy") == scheduler_policy,
@@ -1057,6 +1063,8 @@ def run_campaign(input_path, output_root, *, rounds=5, candidates_per_round=3, m
                     "p5 shadow mode changed across resume; evidence needs a new code identity")
             require(existing_config.get("score_ref_key", "off") == score_ref_key,
                     "score ref key mode changed across resume; evidence needs a new code identity")
+            require(existing_config.get("horizon_adapt", "off") == horizon_adapt,
+                    "horizon adapt mode changed across resume; evidence needs a new code identity")
         database.campaign(campaign_id, config)
         recovered = database.recover(campaign_id)
         if not (directory/"input.json").exists():
@@ -1086,7 +1094,8 @@ def run_campaign(input_path, output_root, *, rounds=5, candidates_per_round=3, m
         # pool-redundancy gate. Rebuild on resume from settled candidate_results in
         # settle order; empty on a fresh run. Members never retroactively re-evaluated.
         qualified_pool = [{"candidate_id": r["candidate_id"],
-                           "canonical_ast": candidates_all[r["candidate_id"]]["canonical_ast"]}
+                           "canonical_ast": candidates_all[r["candidate_id"]]["canonical_ast"],
+                           "archetype": candidate_archetype(candidates_all[r["candidate_id"]])}
                           for r in results
                           if r.get("jq_candidate_allowed") and r.get("candidate_id") in candidates_all]
         # P5 (v2.0 landing): shadow ledger for the P1-P4 contract hooks. Off by
@@ -1322,10 +1331,42 @@ def run_campaign(input_path, output_root, *, rounds=5, candidates_per_round=3, m
                     return
                 result = output["result"]
                 evaluation_id = database.append("evaluation", result)
+                preferred_horizon = None
                 if data_receipt_id is None:
                     admission = AcceptanceService(database).research(evaluation_id)
+                    # P6 (horizon adaptation): research-side facts (summaries /
+                    # learning / E2 pool / final admission) stay on the h=5
+                    # native result. Only the delivery surface (JQ standalone +
+                    # bundle evaluation/admission/policy) may switch to the
+                    # preferred horizon when the scan is on and finds one.
+                    deliver_result = result
+                    deliver_admission = admission
+                    deliver_policy = policy
+                    if horizon_adapt == "on" and admission["jq_candidate_allowed"]:
+                        from .horizon_adapt import scan_preferred_horizon
+                        scanned = scan_preferred_horizon(
+                            database, campaign_id, candidate, output["scores"], baseline_scores,
+                            snapshot, payload["market"], payload["research_clock"],
+                            top_n=top_n, max_trials=request["max_trials"],
+                            minimum_detectable_ic=minimum_detectable_ic)
+                        if scanned["preferred_horizon"] is not None:
+                            deliver_result = scanned["final"]["result"]
+                            deliver_admission = scanned["final"]["admission"]
+                            deliver_policy = scanned["final"]["policy"]
+                            preferred_horizon = scanned["preferred_horizon"]
+                    # C1 (frequency attributes, P-20261026-016): stamp the
+                    # delivery factor_notes with the final horizon — scan hit
+                    # => 20/10, fallback (no hit / adapt off) => 5. segment /
+                    # half_life_days are intentionally NOT stamped here: they
+                    # need a full ic_by_horizon curve plus a name mapping the
+                    # content-addressed candidate does not carry; the pool-level
+                    # frequency table is read via fuxi_v1.factor_frequency by the
+                    # multi-factor synthesis stage instead.
+                    if deliver_result.get("factor_notes") is not None:
+                        deliver_result["factor_notes"]["preferred_horizon"] = preferred_horizon or 5
                     from .full_market_support import diagnostic_jq
-                    script, compiler = diagnostic_jq(result['strategy_ir'],payload['market'],admission,database)
+                    script, compiler = diagnostic_jq(deliver_result['strategy_ir'],payload['market'],deliver_admission,database,
+                                                     factor_scores=output["scores"])
                 else:
                     # Use current authority and revocation state; never copy active receipts into a stale private ledger.
                     formal = EvidenceStore(authority_path)
@@ -1333,10 +1374,14 @@ def run_campaign(input_path, output_root, *, rounds=5, candidates_per_round=3, m
                         formal_id = formal.append('evaluation',result)
                         admission = AcceptanceService(formal).research(formal_id,data_receipt_id)
                         from .full_market_support import diagnostic_jq
-                        script, compiler = diagnostic_jq(result['strategy_ir'],payload['market'],admission,formal)
+                        script, compiler = diagnostic_jq(result['strategy_ir'],payload['market'],admission,formal,
+                                                         factor_scores=output["scores"])
                     finally:
                         formal.close()
                     database.append('authority_admission',admission)
+                    deliver_result = result
+                    deliver_admission = admission
+                    deliver_policy = policy
                 e1, e3 = result["evaluations"][1], result["evaluations"][3]
                 mean_ic = e1["diagnostics"]["spearman"]["mean"]
                 summaries = {"candidate_id": candidate["candidate_id"], "round": round_index, "arm": arm,
@@ -1346,14 +1391,15 @@ def run_campaign(input_path, output_root, *, rounds=5, candidates_per_round=3, m
                             "formal_account_valid": e3["eval_status"] == "valid", "jq_candidate_allowed": admission["jq_candidate_allowed"],
                             "process": process, "evaluation_id": evaluation_id,
                             "result_path": str((directory/"attempts"/attempt/_result_name()).relative_to(root)),
-                            "n_signal_pairs": e1["n_pairs"], "blockers": admission["blockers"]}
+                            "n_signal_pairs": e1["n_pairs"], "blockers": admission["blockers"],
+                            "preferred_horizon": preferred_horizon}
                 summaries["research_p_one_sided"] = (e1["diagnostics"].get("time_uncertainty") or {}).get("p_one_sided")
                 summaries['behavior_hash'] = behavioral_signature(output['scores'],request['research_start'],request['research_end'])
                 summaries['structural_family'] = structural_family(candidate['canonical_ast'])
                 summaries['parent_comparisons'] = result.get('learning_parent_comparisons',[])
-                files = {"candidate.json": candidate, "evaluation.json": result, "admission.json": admission,
-                         "strategy_ir.json": result["strategy_ir"], "jq_strategy.py": script, "compiler.json": compiler,
-                         "scores.json": output["scores"], "policy.json": policy}
+                files = {"candidate.json": candidate, "evaluation.json": deliver_result, "admission.json": deliver_admission,
+                         "strategy_ir.json": deliver_result["strategy_ir"], "jq_strategy.py": script, "compiler.json": compiler,
+                         "scores.json": output["scores"], "policy.json": deliver_policy}
                 if "_score_transport" in output:
                     from .full_market_support import grid_bundle_files
                     files.update(grid_bundle_files(output["scores"], output["_score_transport"]))
@@ -1463,8 +1509,11 @@ def run_campaign(input_path, output_root, *, rounds=5, candidates_per_round=3, m
                 added=evaluate_ast(proposals[0]["canonical_ast"],snapshot)
                 name="added_"+proposals[0]["formula_hash"]
                 # Both arms use identical complete-case cells; missingness cannot change training support silently.
-                if full_options is not None:
-                    from .columnar import common_support_grid
+                # Columnar snapshots return ScoreGrid from evaluate_ast regardless of whether a
+                # full_market_execution block is present; the row/columnary branch is chosen by the
+                # concrete score type, never by the presence of the execution options block.
+                from .columnar import common_support_grid, ScoreGrid
+                if isinstance(baseline_scores, ScoreGrid):
                     common = common_support_grid(baseline_scores, added)
                 else:
                     common={d:{s:baseline_scores[d][s] if added[d][s] is not None else None for s in baseline_scores[d]}
@@ -1504,7 +1553,8 @@ def run_campaign(input_path, output_root, *, rounds=5, candidates_per_round=3, m
             for summary in round_results:
                 if summary.get("jq_candidate_allowed") and summary.get("candidate_id") in candidates_all:
                     qualified_pool.append({"candidate_id": summary["candidate_id"],
-                                           "canonical_ast": candidates_all[summary["candidate_id"]]["canonical_ast"]})
+                                           "canonical_ast": candidates_all[summary["candidate_id"]]["canonical_ast"],
+                                           "archetype": candidate_archetype(candidates_all[summary["candidate_id"]])})
             database.append("round_completed", row, campaign_id+":round:"+str(round_index))
             history.append(row)
             if fitness_mode != "off":
@@ -1531,8 +1581,18 @@ def run_campaign(input_path, output_root, *, rounds=5, candidates_per_round=3, m
         # pass is what the delivery bundles and the daily report must agree on.
         try:
             from .final_admission import canonical_final_admission
+            # A3 (per-horizon final admission): only materialise the horizon
+            # labels when adaptation is on; off leaves labels_by_horizon=None and
+            # the original single-horizon (h=5) path runs bit-identically.
+            labels_by_horizon = None
+            if horizon_adapt == "on" and results:
+                from .datasets import materialize_labels
+                labels_by_horizon = {
+                    h: Labels(materialize_labels(snapshot, payload["market"], horizon=h), snapshot)
+                    for h in (5, 10, 20)}
             final_admission = (canonical_final_admission(results, candidates_all, snapshot, labels,
-                                                         payload["research_clock"], request, top_n=top_n)
+                                                         payload["research_clock"], request, top_n=top_n,
+                                                         labels_by_horizon=labels_by_horizon)
                                if results else {"rule": None, "members": [], "accepted_count": 0,
                                                 "eligible_count": 0, "accepted_ids": []})
         except Exception as exc:  # never lose the campaign because the pass failed

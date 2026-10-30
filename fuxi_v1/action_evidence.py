@@ -5,6 +5,25 @@ from .contracts import digest,require,finite
 from .history import iso,jq_code
 
 
+def snap_vendor_ratio(value, decimals):
+    """Snap vendor float noise back to the announced clean ratio.
+
+    Tushare stores clean A-share dividend terms with float representation noise,
+    e.g. 每10股转增4股 -> stk_div 0.3999993 (announced 0.4), 每10股派1.7元 ->
+    cash_div_tax 0.1699997 (announced 0.17). These would otherwise multiply into a
+    spurious fractional share count and poison account identification. Genuine
+    fractional ratios (换股吸收合并 5/9~0.5555556, 8/27~0.2962963, 5/16=0.3125) sit
+    >=~1e-3 away from any clean grid value and are left untouched, so they still
+    surface as fractional allotments requiring an issuer rounding clause.
+    """
+    if value is None or not finite(value):
+        return value
+    rounded = round(value, decimals)
+    if abs(value - rounded) < 5e-4:
+        return rounded
+    return value
+
+
 def canonical_dividend_row(row):
     """Canonical dividend rights digest inputs shared by the vendor adapter and resolver.
 
@@ -20,6 +39,7 @@ def canonical_dividend_row(row):
         except (ValueError,TypeError):
             return None
     shares=number('stk_div');cash=number('cash_div_tax')
+    shares=snap_vendor_ratio(shares,2);cash=snap_vendor_ratio(cash,3)
     if shares is not None and shares>0 and cash is None:
         cash=0.0
     return {'record_date':iso(row.get('record_date')),'pay_date':iso(row.get('pay_date')),

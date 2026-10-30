@@ -54,6 +54,7 @@ def _evaluate_with(request, payload, snapshot, labels):
     scores = evaluate_ast(request["candidate"]["canonical_ast"], snapshot)
     baseline = evaluate_ast(request["baseline_ast"], snapshot)
     pool_scores = [{"candidate_id": p["candidate_id"], "canonical_ast": p["canonical_ast"],
+                    "archetype": p.get("archetype"),
                     "scores": evaluate_ast(p["canonical_ast"], snapshot)}
                    for p in request.get("pool_candidates", [])]
     result = evaluate_candidate(request["candidate"], scores, baseline, snapshot, labels, payload["market"],
@@ -71,7 +72,8 @@ def _evaluate_with(request, payload, snapshot, labels):
         from .simulation import run_account
         from .research_evaluation import paired_accounts
         spec = dict(result['strategy_ir']['strategy'], candidate_id=parent['candidate_id'])
-        parent_ir = compile_strategy(spec, mix_scores(baseline, parent_scores, .5), snapshot, digest(payload['market']['execution']))
+        # 落地1：父代比较也走纯因子账户（不再 50/50 混合动量），与候选纯因子账户同口径。
+        parent_ir = compile_strategy(spec, parent_scores, snapshot, digest(payload['market']['execution']))
         parent_account = run_account(parent_ir, payload['market'], start=window['research_start'], end=window['research_end'])
         net = paired_accounts(result['candidate_account'], parent_account, window)
         comparison['economic_status'] = net['eval_status']

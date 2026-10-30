@@ -64,7 +64,14 @@ def screen(e1,request,yearly,exchanges):
     intervals=[block_inference_fast(values,block_length=b,alpha=request['alpha']/request.get('max_trials', 1),
                 replicates=request['bootstrap_replicates'],seed=1729) for b in request['block_grid']]
     count=sum(v is not None for v in values)
-    coverage=sum(r['pair_count'] for r in sections)/sum(r['universe_count'] for r in sections)
+    # P-20261028-缺口④：全市场口径下 coverage 分母改用 signal_count（因子适用范围内的
+    # score 有限 cell），而非 universe_count。return20 等因子对「上市不足窗口」或「窗口内
+    # 停牌/退市」的股票天然算不出 score（结构性 ~19%），这些 cell 不参与 IC 却被计入
+    # universe_count 分母，令全市场 coverage 结构性压到 ~68%、恒不达 0.8。coverage 本义是
+    # 「有信号的 cell 里 label 覆盖是否充分」，分母应为 signal_count；universe 口径另存对比。
+    universe_coverage = (sum(r['pair_count'] for r in sections) / sum(r['universe_count'] for r in sections)) if sections else 0.
+    signal_cells = sum(r.get('signal_count', r['universe_count']) for r in sections)
+    coverage = (sum(r['pair_count'] for r in sections) / signal_cells) if signal_cells else 0.
     data_ok=count>=rules['screen_min_sessions'] and coverage>=rules['screen_pair_coverage']
     eligible_years=[x for x in yearly.values() if x['n']>=rules['screen_min_sessions']]
     positive=sum(x['mean_rank_ic'] is not None and x['mean_rank_ic']>0 for x in eligible_years)
@@ -74,7 +81,8 @@ def screen(e1,request,yearly,exchanges):
     passed=passed and year_fraction>=rules['screen_positive_year_fraction'] and exchange_positive>=rules['screen_positive_exchange_count']
     e1['diagnostics'].update(time_uncertainty=intervals[0],block_sensitivity=intervals,
         power_required_sections=None,power_planning_is_gate=False,tail_resolution_adequate=all(x.get('tail_draws_expected',0)>=20 for x in intervals),
-        research_pair_coverage=coverage,yearly=yearly,exchanges=exchanges,positive_year_fraction=year_fraction,
+        research_pair_coverage=coverage,research_pair_coverage_universe=universe_coverage,
+        yearly=yearly,exchanges=exchanges,positive_year_fraction=year_fraction,
         multiple_testing_corrected=True,selection_scope='research_exposed; no confirmatory probability claim')
     if not data_ok:
         e1.update(eval_status='data_insufficient',decision='not_applicable',reject_class=None,metrics=None,reason_code='research_support_inadequate')

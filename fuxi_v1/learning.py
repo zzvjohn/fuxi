@@ -119,7 +119,9 @@ def source_usable(db, token):
 def export_memory(path, target_compatibility):
     """Read-only snapshot of rich feedback; old generic cards remain historical only."""
     with read_source(path) as db:
-        config = db.execute('SELECT config FROM campaigns').fetchall()
+        # Horizon-adapt sub-campaigns (id "<campaign>:h20|h10:<hash>") share this
+        # table; the main campaign is the sole record with no ":" suffix.
+        config = db.execute('SELECT config FROM campaigns WHERE instr(id, ":") = 0').fetchall()
         require(len(config) == 1, 'one campaign per source required')
         source_config = json.loads(config[0][0])
         source_key = source_config.get('learning_compatibility')

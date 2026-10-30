@@ -65,55 +65,75 @@ def ordinal_identity(scores, start, end):
         'semantics':'complete-declared-eligible-section average ties; storage nulls retained'})
 
 
+def _round6(value):
+    """Round float signal scores to 6 decimals (rank-stable, cuts JSON size ~40%).
+
+    Rank IC and top_n selection depend only on ordering; 6 decimals preserve the
+    research-side ordering while the serialised float payload shrinks from ~20
+    chars/float to ~8. P-20261029: full-market (5169-instrument) frozen plans
+    otherwise exceed JoinQuant's 10240 KB strategy-file limit.
+    """
+    return round(value, 6) if isinstance(value, float) else value
+
+
 def strip_unsupported_venues(ir, venues):
     """Derive a JQ-executable IR by dropping venues the compiler cannot map.
 
     Scores and per-decision universes are stripped from a derived execution IR;
     the acceptance receipt keeps binding to the research IR via its unchanged
     ir_hash. P-20261015-013: the adapter is declared, never silently granted.
+    P-20261029: the derived IR keeps only the fields the JQ runtime consumes
+    (signal_session/execution_session/scores) and rounds scores to 6 decimals,
+    so the frozen plan stays under JoinQuant's upload limit without changing
+    the research IR that the acceptance receipt binds.
     """
     venues=set(venues)
     decisions=[]
     for row in ir['decisions']:
-        scores={s:v for s,v in row['scores'].items() if s not in venues}
-        universe=[s for s in row['universe'] if s not in venues]
-        decisions.append({**row,'scores':scores,'universe':universe})
+        scores={s:_round6(v) for s,v in row['scores'].items() if s not in venues}
+        decisions.append({'signal_session':row['signal_session'],
+                          'execution_session':row['execution_session'],
+                          'scores':scores})
     derived={k:v for k,v in ir.items() if k!='ir_hash'}
     derived['decisions']=decisions
     derived['ir_hash']=digest(derived)
     return derived
 
 
-def diagnostic_jq(ir, market, admission, store):
+def diagnostic_jq(ir, market, admission, store, factor_scores=None):
     from .jq_strategy import compile_jq_strategy
     unsupported=sorted({s for row in ir['decisions'] for s in row['scores']
                         if not s.endswith(('.XSHG','.XSHE','.SH','.SZ'))})
     if unsupported:
+        # P-20261015-013: explicit JQ universe adapter. The acceptance receipt
+        # still binds the research IR; the exported frozen plan strips venues
+        # the JQ compiler cannot map (README: BSE mapping unverified, the
+        # platform must not be claimed full-market deliverable).
+        execution_ir=strip_unsupported_venues(ir,unsupported)
+        adapter={'schema_version':'fuxi.jq_universe_adapter.1',
+                 'research_ir_hash':ir['ir_hash'],
+                 'execution_ir_hash':execution_ir['ir_hash'],
+                 'unsupported_instruments':unsupported,
+                 'research_members_removed':len(unsupported),
+                 'status':'jq_venue_mapping_unverified_research_scope_declared'}
         if admission.get('jq_candidate_allowed'):
-            # P-20261015-013: explicit JQ universe adapter. The acceptance receipt
-            # still binds the research IR; the exported frozen plan strips venues
-            # the JQ compiler cannot map (README: BSE mapping unverified, the
-            # platform must not be claimed full-market deliverable).
-            execution_ir=strip_unsupported_venues(ir,unsupported)
             script,compiler=compile_jq_strategy(execution_ir,market,store,
-                                                admission['receipt_id'],research_ir=ir)
-            compiler.update({'universe_adapter':{
-                'schema_version':'fuxi.jq_universe_adapter.1',
-                'research_ir_hash':ir['ir_hash'],
-                'execution_ir_hash':execution_ir['ir_hash'],
-                'unsupported_instruments':unsupported,
-                'research_members_removed':len(unsupported),
-                'status':'jq_venue_mapping_unverified_research_scope_declared'}})
+                                                admission['receipt_id'],research_ir=ir,
+                                                factor_scores=factor_scores)
+            compiler.update({'universe_adapter':adapter})
             return script,compiler
-        body={'purpose':'strategy_diagnostic','status':'unsupported_venue',
-              'ir_hash':ir['ir_hash'],'unsupported_instruments':unsupported,
-              'backtest_orders_allowed':False,'observed_on_jq':False,
-              'research_members_removed':0,
-              'reason':'full A-share research retained; JQ venue adapter not certified'}
-        script=b'# Full A-share diagnostic: JQ export blocked by unsupported venues.\nraise RuntimeError("JQ venue adapter not certified for this frozen IR")\n'
-        body['script_sha256']=hashlib.sha256(script).hexdigest()
-        return script, body
-    return compile_jq_strategy(ir,market,store,admission['receipt_id'])
+        # P-20261029: 未录取因子同样剥离北交所导出可上传脚本，但保持诊断/对账
+        # 模式（backtest_orders_allowed=False，绝不下单），供真实 JQ 回测独立
+        # 复核研究侧 reject 结论。研究 IR 绑定经 universe_adapter.research_ir_hash
+        # 保留，不授予任何 live/下单权限。
+        script,compiler=compile_jq_strategy(execution_ir,market,store=None,
+                                            acceptance_receipt=None,research_ir=ir,
+                                            factor_scores=factor_scores)
+        compiler.update({'universe_adapter':adapter,
+                         'research_reject_independent_recheck':True,
+                         'reason':'research-side reject retained; JQ exported for independent recheck only'})
+        return script,compiler
+    return compile_jq_strategy(ir,market,store,admission['receipt_id'],factor_scores=factor_scores)
 
 
 def grid_bundle_files(scores, grid_reference):

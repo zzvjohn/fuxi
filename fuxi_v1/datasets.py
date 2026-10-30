@@ -91,7 +91,68 @@ def read_calendar(path, start, end):
             "reason":"exact CSV header rows are serialization artifacts, not trading observations"}
 
 
-def local_market_input(raw_root, start, end, max_instruments=24, horizon=5):
+def _liquidity_stratified_codes(root, prices, first, max_instruments):
+    """研究侧 universe_filter 四层口径（build_static_universe 语义）+ 确定性 hash 抽样。
+
+    移植自 research/factor_synthesis_20261021/universe_filter.py，用于把 universe 从
+    「64 只主板」放宽为「有经济学依据的流动性分层全市场池」：
+      L0 板块  : ts_code 首位 in {0,3,6}（沪深主板+中小板+创业板+科创板，排除北交所 8/4/920）
+      L1 上市  : list_date <= window_start - 365 日历天（≈ 研究侧 MIN_LISTED_DAYS=250 交易日）
+      L2 退市  : delist_dates.name 不含 ST/退 且 list_status 不含「退」（当前名近似，非 PIT 历史）
+      L3 流动性: 全期日均成交额(amount) >= 全市场 30% 分位（静态阈值，同 build_static_universe）
+    抽样     : 按 (hash(ts_code), ts_code) 排序取前 max_instruments（确定性、无幸存者偏差）
+
+    口径声明：L2/L3 用全期信息（当前名 + 全期成交额），是研究侧 build_static_universe 的
+    既有语义（静态 universe 定义），非 PIT 时变过滤；不影响因子/信号本身的未来函数约束。
+    """
+    import csv
+    from datetime import date
+    min_listed_calendar_days = 365
+    amt_quantile = 0.30
+    life = {}
+    with open(root / "delist_dates.csv", encoding="utf-8-sig") as f:
+        for row in csv.DictReader(f):
+            code = (row.get("ts_code") or "").strip()
+            if code:
+                life[code] = row
+    first_d = date(int(first[:4]), int(first[4:6]), int(first[6:8]))
+
+    def _listed_ok(code):
+        ld = (life.get(code) or {}).get("list_date")
+        if not ld:
+            return False
+        try:
+            d = date(int(ld[:4]), int(ld[4:6]), int(ld[6:8]))
+        except ValueError:
+            return False
+        return (first_d - d).days >= min_listed_calendar_days
+
+    def _non_st(code):
+        r = life.get(code) or {}
+        name = str(r.get("name") or "")
+        status = str(r.get("list_status") or "")
+        return ("ST" not in name) and ("退" not in name) and ("退" not in status)
+
+    amt = prices.groupby("ts_code")["amount"].mean()
+    amt = amt[amt.notna() & (amt > 0)]
+    threshold = amt.quantile(amt_quantile)
+    liquid = set(amt[amt >= threshold].index)
+    all_codes = sorted(set(prices["ts_code"]))
+    pool = [c for c in all_codes
+            if c[:1] in ("0", "3", "6") and c.endswith((".SZ", ".SH"))
+            and _listed_ok(c) and _non_st(c) and c in liquid]
+
+    def _score(code):
+        return hashlib.sha256(("fuxi-liquidity-stratified-20261028:" + code).encode()).hexdigest()
+    selected = sorted(pool, key=lambda c: (_score(c), c))[:max_instruments]
+    require(len(selected) >= 6, "liquidity-stratified universe below 6 instruments")
+    require(any(c.endswith(".SZ") for c in selected) and any(c.endswith(".SH") for c in selected),
+            "liquidity-stratified universe must span both SZ and SH exchanges")
+    return selected
+
+
+def local_market_input(raw_root, start, end, max_instruments=24, horizon=5,
+                       universe_mode="mainboard_hash"):
     """Bounded historical sample. Initial universe depends only on the first session.
 
     CSV channels lack archive-PIT/event completeness proof. Returned provenance
@@ -113,25 +174,31 @@ def local_market_input(raw_root, start, end, max_instruments=24, horizon=5):
         if len(part):
             parts.append(part)
     prices = pd.concat(parts, ignore_index=True)
-    initial = prices[(prices.trade_date == first) & prices.ts_code.str.match(r"^(000|600)\d{3}\.(SZ|SH)$")]
-    codes = sorted(set(initial.ts_code))
-    # P-20261017（根源修复）：字符串排序抽样有两个缺陷——(1) 000*.SZ 字典序恒 < 600*.SH，
-    # 取前 N 只全部落深市、沪市一只没有，E1 的 screen_positive_exchange_count=2（沪深两所
-    # 都要正 IC）必然 reject；(2) 即便按交易所分半，`sz[:half]` 仍取代码序最小的老股票，
-    # 引入幸存者偏差。改为分交易所 hash 抽样（固定 salt，可复现、无幸存者偏差），与
-    # history.select_cohort 的抽样纪律一致。
-    def _score(code):
-        return hashlib.sha256(("fuxi-local-market-input-20261017:" + code).encode()).hexdigest()
-    sz = sorted((c for c in codes if c.endswith(".SZ")), key=_score)
-    sh = sorted((c for c in codes if c.endswith(".SH")), key=_score)
-    half = max_instruments // 2
-    selected = sz[:half] + sh[:half]
-    if len(selected) < max_instruments:
-        rest = sorted((set(codes) - set(selected)), key=_score)
-        selected += rest[:max_instruments - len(selected)]
-    require(len(selected) >= 6, "initial-session main-board sample unavailable")
-    require(any(c.endswith(".SZ") for c in selected) and any(c.endswith(".SH") for c in selected),
-            "initial-session sample must span both SZ and SH exchanges")
+    selection_desc = "first-session main-board code order; no future selection"
+    if universe_mode == "liquidity_stratified":
+        selected = _liquidity_stratified_codes(root, prices, first, max_instruments)
+        selection_desc = ("liquidity-stratified full-A-share (board 0/3/6 + list>=250td approx "
+                          "+ non-ST/delist + amount>=30pct) then deterministic hash sample")
+    else:
+        initial = prices[(prices.trade_date == first) & prices.ts_code.str.match(r"^(000|600)\d{3}\.(SZ|SH)$")]
+        codes = sorted(set(initial.ts_code))
+        # P-20261017（根源修复）：字符串排序抽样有两个缺陷——(1) 000*.SZ 字典序恒 < 600*.SH，
+        # 取前 N 只全部落深市、沪市一只没有，E1 的 screen_positive_exchange_count=2（沪深两所
+        # 都要正 IC）必然 reject；(2) 即便按交易所分半，`sz[:half]` 仍取代码序最小的老股票，
+        # 引入幸存者偏差。改为分交易所 hash 抽样（固定 salt，可复现、无幸存者偏差），与
+        # history.select_cohort 的抽样纪律一致。
+        def _score(code):
+            return hashlib.sha256(("fuxi-local-market-input-20261017:" + code).encode()).hexdigest()
+        sz = sorted((c for c in codes if c.endswith(".SZ")), key=_score)
+        sh = sorted((c for c in codes if c.endswith(".SH")), key=_score)
+        half = max_instruments // 2
+        selected = sz[:half] + sh[:half]
+        if len(selected) < max_instruments:
+            rest = sorted((set(codes) - set(selected)), key=_score)
+            selected += rest[:max_instruments - len(selected)]
+        require(len(selected) >= 6, "initial-session main-board sample unavailable")
+        require(any(c.endswith(".SZ") for c in selected) and any(c.endswith(".SH") for c in selected),
+                "initial-session sample must span both SZ and SH exchanges")
     prices = prices[prices.ts_code.isin(selected)]
     require(not prices.duplicated(["trade_date", "ts_code"]).any(), "duplicate raw price cell")
     def subset(name, columns):
@@ -192,7 +259,7 @@ def local_market_input(raw_root, start, end, max_instruments=24, horizon=5):
                     quality={"pit_certified": False, "universe_certified": False, "account_events_certified": False,
                              "gaps": ["historical_revision_archive_unverified", "suspension_semantics_unverified",
                                       "corporate_action_entitlement_coverage_unverified", "ST_listing_point_in_time_unverified"]},
-                    provenance={"source_hashes": hashes, "selection": "first-session main-board code order; no future selection",
+                    provenance={"source_hashes": hashes, "selection": selection_desc,
                                 "calendar_parse_audit":calendar_audit,
                                 "availability": "conservative 18:00 assumption; not historical publication proof",
                                 "units": {"vol": "hands*100 -> shares", "amount": "thousand_CNY*1000 -> CNY"}})

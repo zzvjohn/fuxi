@@ -25,7 +25,8 @@ CLASSIFICATIONS = (
     'initial_observation_no_prior_holdings', 'constant_factor_corroborated_by_stk_factor')
 MARK_SOURCES = ('observed_close', 'declared_frozen_last_close_on_vendor_halt',
                 'declared_ex_cash_reference_on_vendor_halt',
-                'halt_action_reference_not_identifiable', 'observed_close_on_vendor_partial_halt')
+                'halt_action_reference_not_identifiable', 'observed_close_on_vendor_partial_halt',
+                'declared_frozen_last_close_on_delisting')
 NAME_STATES = ('normal', 'st', 'unknown', 'not_yet_published', 'conflicting')
 REASONS = ('not_listed_or_delisted', 'listing_age', 'name_not_normal',
            'halt_or_tradability_unknown', 'quote_missing', 'corporate_action_unknown')
@@ -198,7 +199,13 @@ def derive_market_arrays(sessions, codes, members, numbers, masks, names, terms,
         freeze = full_halt[i] & ~conflict[i] & ~np.isfinite(close) & np.isfinite(last_price)
         marks[i, freeze] = last_price[freeze]
         mark_source[i, freeze] = MARK_SOURCES.index('declared_frozen_last_close_on_vendor_halt')
-        halt_known = freeze & (current == last_adj) & np.isfinite(current)
+        # P-20261028-缺口③ 类型 A: vendor 复权因子在停牌期间会做微小修订漂移
+        # (实测 000982 停牌日 16.841->16.8414, 相对 0.0024%)，严格 current==last_adj
+        # 会把这天误判为 unknown，破坏退市整理期停牌股的持仓可识别性。复用 tiny 的
+        # 1% 相对容差（与 P-20261015-011 声明的 vendor 漂移 ~0.76% 同界），真实除权
+        # 除息远超 1% 不会被误放行。
+        with np.errstate(invalid='ignore', divide='ignore'):
+            halt_known = freeze & np.isfinite(current) & np.isfinite(last_adj) & (np.abs(current / last_adj - 1) <= .01)
         category[i, halt_known] = CLASSIFICATIONS.index('unchanged_factor_on_recorded_full_halt')
         initial = (i == 0) | (active[i] & ~seen_quote)
         initial = initial & np.isfinite(current) & np.isfinite(close)
@@ -243,6 +250,26 @@ def derive_market_arrays(sessions, codes, members, numbers, masks, names, terms,
             'unchanged_factor_on_recorded_full_halt', 'initial_observation_no_prior_holdings',
             'constant_factor_corroborated_by_stk_factor')]
         known[i] = active[i] & np.isin(category[i], known_codes)
+        # 停牌冻结 + adj_factor 停止发布：close 已冻结在 last_price（可估值），corporate action
+        # 为「停牌」（已知）。退市整理期的停牌股 adj_factor 会永久停止发布（NaN），若据此归
+        # missing_evidence 则持有账户在退市后 unresolved（P-20261028-缺口③）。adj_factor 若仍
+        # 有限但已变化（隐藏除权）则不在此列，仍保持 unknown。
+        known[i] |= freeze & ~np.isfinite(current)
+        # P-20261028-缺口③ 类型 B: 退市摘牌后 active=False，账户在退市整理期停牌无法卖出、
+        # 被迫持有。摘牌后该 cell 无 bar（corporate_action_known=False）会让持有账户
+        # unresolved。按退市前最后估值 last_price 冻结 mark 并保持 known，使持有账户可识别；
+        # 未上市(last_price=NaN)不命中。这是 snapshot 已声明的 research gap
+        # (incomplete_event_and_retired_asset_marks) 的显式落点，不伪装成退市结算价。
+        retired = ~active[i] & np.isfinite(last_price)
+        marks[i, retired] = last_price[retired]
+        mark_source[i, retired] = MARK_SOURCES.index('declared_frozen_last_close_on_delisting')
+        known[i, retired] = True
+        # P-20261028-缺口③ 类型 C: 退市摘牌后该股永久停牌，账户被追持有且无法卖出。
+        # 若不标记 paused，退市 cell 的 open/volume/up_limit/down_limit 均为 NaN，账户
+        # 每周尝试卖出会落入 market_rule_or_quote_missing gap 而使整个账户 unidentifiable。
+        # 退市=永久停牌，标记 paused=True 让卖出订单以 paused(非 gap)拒绝，持仓仍按
+        # last_price 冻结估值。这是 类型 B 的可交易性配套，不伪装成退市结算价。
+        paused[i, retired] = 1
         for term in terms_at[i]:
             j = inst_ci[term['instrument']]
             known[i, j] = bool(active[i, j] and term['status'] in SUPPORTED)
@@ -462,9 +489,41 @@ def build_full_market_input(catalog_root, output, *, start='2024-01-02', end='20
              'latest_industry': industry, 'array_refs': audit_refs,
              'listing_age_calendar_days': listing_age_calendar_days,
              'elapsed_seconds': time.monotonic() - started, 'source_binding': source}
+    # ---- S3 列式认证派生：与行式 derive_account_ledger_snapshot.py 同口径。
+    #      S1 停复牌 / S2 公司行动已在 derive_market_arrays 内完成（halt_records / terms /
+    #      resolve_action_terms / crosscheck），这里只跑 certify_columnar 并把 flag 写回
+    #      market，再重哈希 market_hash 与 labels.evidence_namespace。----
+    from .certification_columnar import certify_columnar
+    cert = certify_columnar({'snapshot': snapshot, 'market': market, 'labels': labels},
+                            lifecycle=life, certified_at=sessions[-1] + 'T20:00:00+08:00')
+    market['event_coverage_certified'] = cert['flags']['event_coverage_certified']['value']
+    market['tradability_certified'] = cert['flags']['tradability_certified']['value']
+    market['certification_hash'] = cert['certification_hash']
+    market['certification_snapshot_hash'] = cert['snapshot_hash']
+    market['market_hash'] = digest({k: v for k, v in market.items() if k != 'market_hash'})
+    labels['evidence_namespace'] = market['market_hash']
+    research_receipt = {
+        'schema_version': 'fuxi.market_assurance.1',
+        'review': 'fuxi-research-derived-contract-validation',
+        'kind': 'derived_research_contract_validation',
+        'investment_eligibility_certified': False,
+        'universe_certified': cert['flags']['universe_certified']['value'],
+        'reviewed_at': sessions[-1] + 'T20:00:00+08:00',
+    }
+    market['investment_assurance'] = {
+        'schema_version': 'fuxi.market_assurance.1',
+        'snapshot_hash': cert['snapshot_hash'],
+        'market_digest': cert['market_digest'],
+        'receipt_id': 'fuxi-research-' + cert['certification_hash'][:16],
+        'assurance_hash': digest(research_receipt),
+    }
+    market['market_hash'] = digest({k: v for k, v in market.items() if k != 'market_hash'})
+    labels['evidence_namespace'] = market['market_hash']
     payload = {'schema_version': 'fuxi.campaign_input.1', 'snapshot': snapshot, 'labels': labels,
-               'market': market, 'research_clock': sessions[-1] + 'T20:00:00+08:00', 'audit': audit}
+               'market': market, 'research_clock': sessions[-1] + 'T20:00:00+08:00', 'audit': audit,
+               'certificate': cert}
     save_new(out / 'input.json', payload)
+    save_new(out / 'CERTIFICATE.json', cert)
     save_new(out / 'AUDIT.json', audit)
     save_new(out / 'RECEIPT.json', {'input_sha256': file_hash(out / 'input.json'), 'snapshot_hash': digest(snapshot),
         'market_hash': market['market_hash'], 'label_hash': digest(labels), 'audit_hash': digest(audit),

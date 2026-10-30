@@ -35,7 +35,10 @@ def _source(report_path):
     require(config.get('learning_compatibility') == key, 'native feedback compatibility mismatch')
     database = root / 'evidence.sqlite'
     with read_source(database) as db:
-        configs = db.execute('SELECT config FROM campaigns').fetchall()
+        # Horizon-adapt registers sub-campaigns (id "<campaign>:h20|h10:<hash>") in
+        # the same campaigns table; the main campaign is the sole record whose id
+        # carries no ":" suffix. Assert against that record only (P-20261026-015).
+        configs = db.execute('SELECT config FROM campaigns WHERE instr(id, ":") = 0').fetchall()
         require(len(configs) == 1 and json.loads(configs[0][0]) == config, 'native feedback config fact mismatch')
         reports = db.execute("SELECT payload,hash FROM facts WHERE kind='campaign_report'").fetchall()
         require(any(row['hash'] == digest(report) and load_fact(row['payload']) == report for row in reports),
