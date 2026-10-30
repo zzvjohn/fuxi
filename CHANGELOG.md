@@ -3,6 +3,37 @@
 本项目遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 风格。
 版本号自 v2.0.0 起与产品名对齐；`v0.7.x` 段为旧伏羲的工程批次账本，两者并行记录。
 
+## [2.3.0] - 2026-10-30
+
+### 版本记录（工程批次账本同步）
+- 工程批次账本 `data/version_registry.json` 同步登记 **v0.7.220 → v0.7.227（2026-10-22 ~ 10-29，8 批次，全为影子/零生产裁决的隔离研究）**。
+  源树 `CHANGELOG.md` 已重渲染至 **228 个版本 / 384 条已落地提案全部编号**。
+  发布仓 README 工程账本引用同步至 v0.7.227。
+
+### Added
+- **E3 三层基线 `e3_baseline.py`**：候选因子评估基线从「单一动量 straw-man」重构为三层——
+  Tier1 同 archetype 已录取因子等权 rank 组合（匹配控制）、Tier2 确定性随机零分布求分位、
+  Tier3 CSI300/CSI500 绝对超额下限。候选账户/单通道剥离/父代比较全部改为纯因子口径
+  （去掉 50/50 混合动量），与 JQ 导出 dense rank 一致。
+- **纯因子组合收益快照**：E3 metrics 加 `candidate_pure_factor_total_return`，用于早期识别
+  IC 双达标但账户亏钱的因子（诊断 IC 与账户收益断层）。
+
+### Changed
+- **E2 冗余灰色区**：`0.5 ≤ corr < 0.7` 时 `pool_redundancy` 返回 `economic_overlap_required`，
+  E2 决策延后到 E3 账户层做经济重叠配对增量判定，堵住 0.5~0.7 灰色区漏网（此前 0.619/0.655
+  两对短反转因子被误录取）。
+- **裸字段水平暴露拦截**：递归剥离 rank/zscore/neg/abs 后到达裸 `{"field": ...}` 叶子即判为
+  `raw_level_exposure`，录取层硬 blocker `raw_level_exposure_cannot_grant_alpha`，禁止裸字段当 alpha 录取。
+- **预算提速**：`DEFAULT_WORKER_TIMEOUT_SECONDS` 600→800s（`budgets.py`，10-28）。
+
+### Fixed
+- **JQ 导出 `collections.Mapping` 兼容**：`_py27_compat` 由「硬替换成 `from collections import Mapping`」
+  改为运行时版本条件导入（`try: from collections.abc import Mapping / except ImportError: from collections import Mapping`），
+  同一份脚本在聚宽平台 Python 2.7 与本地 Python 3.11 均可解析。
+- **JQ `factor_ranks` 缺失**：`compile_jq_strategy` 的 `factor_scores=None` 曾生成缺 `factor_ranks` 的
+  残缺 bundle（聚宽 rebalance 时 KeyError）。现从 `decisions.scores`（落地 1 后即纯因子口径）回退生成
+  dense rank，并在 frozen/metadata 标注 `factor_ranks_origin`（explicit/fallback_from_decisions）。
+
 ## [2.2.0] - 2026-10-21
 
 ### 版本记录（工程批次账本同步）
