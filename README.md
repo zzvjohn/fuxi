@@ -1,7 +1,7 @@
-# 伏羲 v2.0 · A股因子研究闭环系统
+# 伏羲 · A股因子研究闭环系统
 
-> **产品版本**：**v2.7.0**（2026-12-08）｜ **内核版本**：2.7.0（`fuxi_v1/__init__.py::__version__`）
-> **工程账本**：v0.7.253（`data/version_registry.json`，255 个批次条目）
+> **产品版本**：**v2.7.0**（2026-10-31 定版）｜ **内核版本**：2.7.0（`fuxi_v1/__init__.py::__version__`）
+> **工程账本**：v0.7.253（`data/version_registry.json`，254 个批次条目）
 > **语言**：Python 3.10+ ｜**回测平台**：聚宽 JoinQuant（人工上传 / 原始结果回传）
 > 英文版见 [README_EN.md](README_EN.md) ｜架构细节见 [ARCHITECTURE.md](ARCHITECTURE.md)
 
@@ -61,13 +61,27 @@ python -X utf8 -m fuxi_v1 campaign --input reports/_smoke/synthetic.json \
 
 | 坐标系 | 含义 | 载体 |
 |---|---|---|
-| **v2.7.0** | **产品版本 = 内核版本**（已对齐，2026-12-08） | `fuxi_v1/__init__.py` · `VERSION` |
-| v2.0 | 产品定版架构：本文档描述的完整系统 | `ARCHITECTURE.md` |
+| **v2.7.0** | **产品版本 = 内核版本**（当前 2.7.0，2026-10-31 定版） | `fuxi_v1/__init__.py` · `VERSION` |
+| v2.0 | 产品定版架构：本文档描述的完整系统（七层结构 + E0–E5 判定口径） | `ARCHITECTURE.md` |
 | v0.7.x | 工程迭代账本（逐批提案），当前 v0.7.253 | `data/version_registry.json` |
 
-> 版本号自 **2.0.0** 起与产品名对齐（`__version__` 由 `1.0.0-rc12` 直接跳到 `2.0.0`，无残留旧号）；当前 **2.7.0**（2026-12-08）。
+> 版本号自 **2.0.0** 起与产品名对齐（`__version__` 由 `1.0.0-rc12` 直接跳到 `2.0.0`，无残留旧号）；
+> 当前 **2.7.0**（2026-10-31 定版）。
 > 看到 `v0.7.253` 不等于系统停在 v0.7 架构：v0.7.x 是**工程批次编号**，不是产品版本。
 > 两者并行记录，是本项目的既定版本纪律，不是版本回退。
+
+### 1.1 版本演进
+
+| 版本 | 日期 | 要点 |
+|---|---|---|
+| **v2.0** | 2026-10-18 | 产品定版：快照 hash 抽样修复、GA 默认 on、M1/M2 提速 3.2x、E1 通过率 22–25% |
+| **v2.1** | 2026-10-20 | 慢循环落地 + E1 单调性/适用性/regime/市值分段 + 预算提速 |
+| **v2.2** | 2026-10-21 | 量纲语法系统（types_core）+ GFlowNet 生产臂（第 6 臂）+ factor_mining 旁挂库 |
+| **v2.3** | 2026-10-30 | E3 三层基线 / 裸字段拦截 / JQ 导出修复 |
+| **v2.4** | 2026-10-30 | 全市场列式快照换池定版（485 sessions / 5550 members）+ 治理容量 + D1–D3 修复 |
+| **v2.5** | 2026-10-31 | 成交价模型去 tick 单向量化 |
+| **v2.6** | 2026-10-31 | 聚宽侧 5bp 冲击改金额台账（平台滑点置 0 + `nav_net` 通道） |
+| **v2.7** | 2026-10-31 | 持仓数登记（`holdings.py`，top_n 登记参数化） |
 
 ---
 
@@ -92,7 +106,7 @@ python -X utf8 -m fuxi_v1 campaign --input reports/_smoke/synthetic.json \
 ┌─────────────────────────────────────────────────────────────┐
 │ 入口层   cycle_orchestrator（日循环） · unified_runner（单次）│
 ├─────────────────────────────────────────────────────────────┤
-│ 数据层   native64 快照 · 历史 PIT 快照 · 列式 ScoreGrid      │
+│ 数据层   native64 快照 · 全市场列式快照 · 历史 PIT · ScoreGrid│
 ├─────────────────────────────────────────────────────────────┤
 │ 研究层   L0 原型归并 → L1 假设选择 → L2 臂调度 → L3 反思     │
 ├─────────────────────────────────────────────────────────────┤
@@ -102,11 +116,15 @@ python -X utf8 -m fuxi_v1 campaign --input reports/_smoke/synthetic.json \
 ├─────────────────────────────────────────────────────────────┤
 │ 证据层   evidence.sqlite（事务性 facts）· governance（写者锁）│
 ├─────────────────────────────────────────────────────────────┤
-│ 出口层   JQ 策略导出 · 前瞻归档 · 独立数据认证               │
+│ 出口层   JQ 导出（frozen / live）· 因子库 · 归档 · 保留策略  │
 └─────────────────────────────────────────────────────────────┘
 ```
 
 数据流单向：**数据 → 研究 → 搜索 → 评估 → 证据 → 出口**，没有任何一层能反向改写上游冻结产物。
+
+> **v2.4 换池**：研究窗改用全市场列式闭环快照（`fullmarket_columnar_2025d`，5550 members /
+> 485 sessions，执行侧约 5169 只可交易），取代 native64 的 1212 sessions 窗口。换池即换窗，
+> 跨窗口的 E1 通过率、ICIR 等读数不可直接续比。
 
 ---
 
@@ -114,30 +132,43 @@ python -X utf8 -m fuxi_v1 campaign --input reports/_smoke/synthetic.json \
 
 ```
 e:\quant\
-├── fuxi_v1/                  # v2.0 内核（研究主链路）
-│   ├── unified_runner.py     # 单次有界工作流（source-keyed 幂等）
-│   ├── __main__.py           # CLI 命令族
-│   ├── campaign.py           # campaign 主循环 / L1-L2 调度
-│   ├── search.py ga_ops.py dsl.py edits.py   # 搜索层
-│   ├── research_evaluation.py research_protocol.py  # E 道评估
-│   ├── evidence.py governance.py monitoring.py      # 证据层
-│   ├── export.py jq_strategy.py forward_archive.py  # 出口层
-│   └── tests/                # 回归测试
-├── scripts/                  # 编排与运维脚本
-│   ├── cycle_orchestrator.py # 日循环编排
-│   ├── rebuild_snapshot_1212.py
-│   ├── knowledge_card.py     # 知识卡：init/add/list/promote/verify
-│   └── version_bump.py       # 版本账本登记
-├── research/factor_alchemy/  # 旧 v0.7 因子炼金库（LLM 客户端等仍被复用）
-├── data/                     # 原始数据与快照（体积大，不入库）
-│   ├── raw/                  # 原始 CSV 通道
-│   ├── fuxi_unified/snapshots/
-│   └── version_registry.json # 工程版本账本
-├── reports/                  # 面向决策的成果（日报 / 审计 / 裁决）
-├── ARCHITECTURE.md           # v2.0 架构权威文档
-├── AGENTS.md                 # 项目铁律与运行纪律
-├── .env.example              # 凭据模板（本文件不含真实值）
-└── credentials.py            # 统一凭据加载（Tushare / 聚宽 / WorldQuant）
+├── fuxi_v1/                    # 研究内核（产品版本 2.7.0）
+│   ├── unified_runner.py       # 单次有界工作流（source-keyed 幂等）
+│   ├── __main__.py             # CLI 命令族
+│   ├── campaign.py             # campaign 主循环 / L1-L2 调度
+│   ├── search.py ga_ops.py dsl.py edits.py                # 搜索层
+│   ├── research_evaluation.py research_protocol.py        # E 道评估
+│   ├── acceptance.py final_admission.py manual_handoff.py # 准入与移交
+│   ├── execution.py budgets.py exec_semantics.py          # 执行/预算/回传冒烟判据
+│   ├── holdings.py             # v2.7 持仓数登记（top_n 参数化）
+│   ├── e3_baseline.py portfolio.py simulation.py monotonicity.py  # 账户/基线/模拟
+│   ├── columnar.py datasets.py full_market_input.py full_market_support.py  # 快照与数据
+│   ├── horizon_adapt.py        # 频率适配（preferred_horizon 扫描）
+│   ├── shared_feedback.py operations.py                   # 反馈与运维
+│   ├── evidence.py governance.py monitoring.py            # 证据层
+│   ├── export.py jq_strategy.py forward_archive.py        # 出口层
+│   └── tests/                  # 回归测试
+├── scripts/                    # 编排与运维脚本
+│   ├── cycle_orchestrator.py   # 日循环编排（生产入口）
+│   ├── collect_sw_daily.py stage0_daily_update_v3.py      # 数据更新
+│   ├── collect_second_source.py data_freshness_guard.py   # 第二数据源 / 新鲜度
+│   ├── daily_factor_hypothesis.py                         # 每日因子假设
+│   ├── knowledge_card.py       # 知识卡：init/add/list/promote/verify
+│   ├── gen_jq_live_from_run.py # JQ live 现场计算型生成（上传/多年回测唯一标的）
+│   ├── fuxi_retention.py       # 每日数据瘦身（分级保留）
+│   ├── build_full_market_snapshot.py rebuild_snapshot_1212.py  # 快照构建
+│   └── version_bump.py         # 版本账本登记
+├── factor_library/             # JQ 因子库（ingest.py 幂等并入，本地资产）
+├── research/factor_alchemy/    # 旧 v0.7 因子炼金库（LLM 客户端等仍被复用）
+├── data/                       # 原始数据与快照（体积大，不入库）
+│   ├── raw/                    # 原始 CSV 通道
+│   ├── fuxi_unified/snapshots/ # 含全市场列式快照 fullmarket_columnar_2025d
+│   └── version_registry.json   # 工程版本账本
+├── reports/                    # 面向决策的成果（日报 / 审计 / 裁决）
+├── ARCHITECTURE.md             # 架构权威文档（第 1.3 节为版本坐标系）
+├── AGENTS.md                   # 项目铁律与运行纪律
+├── .env.example                # 凭据模板（本文件不含真实值）
+└── credentials.py              # 统一凭据加载（Tushare / 聚宽 / WorldQuant）
 ```
 
 ---
@@ -257,6 +288,30 @@ python -X utf8 -m fuxi_v1 verify reports/_smoke/campaigns
 | `python -m fuxi_v1 work-packages` / `blueprint` | 工作包与蓝图状态 |
 | `python scripts/version_bump.py --bump` | 版本账本登记 |
 
+### 5.7 生产日循环（v2.4 起）
+
+每日闭环由 `scripts/cycle_orchestrator.py` 驱动，串起
+「知识探索 → 数据采集 → 因子假设提出 → 因子生成筛选 → 回测验证 → 经验积累 → 自进化反馈」七环节：
+
+```powershell
+# Windows：显式串行 + 单 worker 持久池（约 2× 提速；总预算 cap 70000s）
+$env:FUXI_CYCLE_PARALLEL='0'; $env:FUXI_V1_PERSISTENT_POOL='1'; $env:FUXI_V1_POOL_SIZE='1'
+python -X utf8 scripts\cycle_orchestrator.py run --refresh-data `
+  --snapshot data\fuxi_unified\snapshots\fullmarket_columnar_2025d\input.json `
+  --rounds 20 --candidates 4
+```
+
+要点：
+
+- **研究窗**：全市场列式快照（5550 members / 485 sessions，执行侧约 5169 只）；E1 t 门槛与最低
+  可检测 ICIR 由编排器按实际窗口现算，禁止沿用 native64（1212 sessions）旧值。
+- **JQ 产出双形态**：`jq_candidate_allowed=True` 时必须同时产出 standalone **冻结回放**
+  （与 bundle 字节一致，仅用于 parity 验收）与 **live 现场计算型**
+  （`scripts/gen_jq_live_from_run.py`，全窗口 2021-01-01~2026-09-30）——live 是上传聚宽与
+  多年回测的唯一标的。
+- **因子库**：新 JQ candidate 幂等并入 `factor_library/`（`ingest.py`）。
+- **每日瘦身**：闭环结束后执行 `python scripts\fuxi_retention.py --apply --tier all` 分级保留证据。
+
 ---
 
 ## 6. 配置与开关
@@ -267,9 +322,10 @@ python -X utf8 -m fuxi_v1 verify reports/_smoke/campaigns
 |---|---|---|
 | `FUXI_V1_GA_OPS` | `on` | refine/combine 走有界 GA；`off` 回退单叶变异 |
 | `FUXI_V1_PARALLEL_CANDIDATES` | `off` | 轮内候选并行评估 |
-| `FUXI_V1_PERSISTENT_POOL` | `off` | 持久 worker 池，复用快照缓存 |
-| `FUXI_V1_POOL_SIZE` | `2` | 池大小（推荐 4） |
+| `FUXI_V1_PERSISTENT_POOL` | `off` | 持久 worker 池，复用快照缓存（生产日循环开 `1`） |
+| `FUXI_V1_POOL_SIZE` | `2` | 池大小（推荐 4；日循环串行用 1） |
 | `FUXI_V1_POOL_MAX_REQUESTS` | `8` | 每 slot 请求数上限后 recycle（推荐 40） |
+| `FUXI_V1_HORIZON_ADAPT` | `on` | 候选级调仓频率适配（preferred_horizon 扫描，h20/h10，兜底 h5）；不改 E0–E4 判定口径，`off` 恒为 h5 |
 
 ### 6.2 预算常量（代码内，`fuxi_v1/ga_ops.py`）
 
@@ -340,7 +396,10 @@ t_hurdle = z(1 - α / (2 × max_trials))
 min_detectable_ICIR = t_hurdle / sqrt(n_sections)
 ```
 
-研究窗 1125 截面时，`max_trials` 80 对应 t=3.42、最低可检测 ICIR=0.102。
+研究窗 1125 截面（native64 口径）时，`max_trials` 80 对应 t=3.42、最低可检测 ICIR=0.102。
+
+> **换窗口径（v2.4 起）**：研究窗为全市场列式快照（485 sessions），t 门槛与最低可检测 ICIR
+> 由编排器按实际窗口现算并写入日报实测值，禁止沿用 native64 旧值。
 
 > **JQ 是唯一真相源**：本地 IC 只做否决、不做排序。每个 JQ 回测必须输出逐因子 Rank IC/ICIR。
 
@@ -350,7 +409,11 @@ min_detectable_ICIR = t_hurdle / sqrt(n_sections)
 
 写文档最容易骗人的地方，所以这一节只写已经核对过的读数：
 
-- **v2.0 已定版**（2026-10-18），研究主链路 E 道可用；工程批次已登记至 v0.7.253（2026-12-08）。
+- **当前产品版本 v2.7.0**（2026-10-31 持仓数登记；v2.4 起研究窗为全市场列式快照）；
+  研究主链路 E 道可用，工程批次已登记至 v0.7.253（2026-11-29，254 个批次条目）。
+- **日循环已落地**：v2.4 每日闭环研究（七环节）由本地定时任务每日 08:00 驱动，
+  串行 + 单 worker 持久池（预算 cap 70000s）；JQ 候选须同时交付 frozen standalone（parity）
+  与 live 现场计算型（上传/多年回测唯一标的），新因子幂等并入 `factor_library/`。
 - **G 道（G0 合法性预检 / G1 诊断路由 / G2 账户席位）仍在影子验证期**，
   处于 P5 shadow，只写 facts、不参与任何决策，因此未纳入 `ARCHITECTURE.md` 主链路。
 - **蓝图 §9 统计级验收仍在积累**（需 ≥100 轮影子 + 独立重复 + 在途项修复）。

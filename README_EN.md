@@ -1,7 +1,7 @@
-# Fuxi v2.0 — A-Share Factor Research Closed Loop
+# Fuxi — A-Share Factor Research Closed Loop
 
-> **Product version**: **v2.7.0** (aligned with the product name, defined 2026-12-08) | **Kernel version**: 2.7.0 (`fuxi_v1/__init__.py::__version__`)
-> **Engineering ledger**: v0.7.253 (`data/version_registry.json`, 255 batch entries)
+> **Product version**: **v2.7.0** (defined 2026-10-31) | **Kernel version**: 2.7.0 (`fuxi_v1/__init__.py::__version__`)
+> **Engineering ledger**: v0.7.253 (`data/version_registry.json`, 254 batch entries)
 > **Language**: Python 3.10+ | **Backtest platform**: JoinQuant (manual upload / raw-result hand-back)
 > Chinese version: [README.md](README.md) | Architecture: [ARCHITECTURE.md](ARCHITECTURE.md)
 
@@ -65,14 +65,27 @@ Three non-negotiable principles:
 
 | Coordinate | Meaning | Carrier |
 |---|---|---|
-| **v2.7.0** | **Product version = kernel version** (aligned, 2026-12-08) | `fuxi_v1/__init__.py` · `VERSION` |
-| v2.0 | Product release architecture: the complete system described here | `ARCHITECTURE.md` |
+| **v2.7.0** | **Product version = kernel version** (current 2.7.0, defined 2026-10-31) | `fuxi_v1/__init__.py` · `VERSION` |
+| v2.0 | Product release architecture: the complete system described here (7 layers + E0–E5 gates) | `ARCHITECTURE.md` |
 | v0.7.x | Engineering iteration ledger (per-batch proposals), currently v0.7.253 | `data/version_registry.json` |
 
-> The version number is now **2.7.0**, aligned with the product name v2.0 (`__version__` moved straight
-> from `1.0.0-rc12` to `2.0.0`, with no stale value left behind).
+> The version number is now **2.7.0** (defined 2026-10-31), aligned with the product name v2.0
+> (`__version__` moved straight from `1.0.0-rc12` to `2.0.0`, with no stale value left behind).
 > Seeing `v0.7.253` does **not** mean the system is still on the v0.7 architecture: v0.7.x is an
 > **engineering batch number**, not the product version. Both are recorded in parallel by design.
+
+### 1.1 Version history
+
+| Version | Date | Highlights |
+|---|---|---|
+| **v2.0** | 2026-10-18 | Product release: hash-sampling fix, GA on by default, M1/M2 speedup 3.2x, E1 pass rate 22–25% |
+| **v2.1** | 2026-10-20 | Slow loop + E1 monotonicity/applicability/regime/market-cap segmentation + budget speedup |
+| **v2.2** | 2026-10-21 | Dimensional-grammar system (types_core) + GFlowNet production arm (arm 6) + factor_mining side library |
+| **v2.3** | 2026-10-30 | E3 three-layer baseline / bare-field interception / JQ export fixes |
+| **v2.4** | 2026-10-30 | Full-market columnar snapshot as research window (485 sessions / 5550 members) + governance capacity + D1–D3 fixes |
+| **v2.5** | 2026-10-31 | Trade-price model: de-tick single-direction quantization |
+| **v2.6** | 2026-10-31 | JoinQuant-side 5bp impact moved to a money ledger (platform slippage set to 0 + `nav_net` channel) |
+| **v2.7** | 2026-10-31 | Holdings-count registration (`holdings.py`, top_n as a registered parameter) |
 
 ---
 
@@ -98,7 +111,7 @@ lifts it automatically.
 ┌─────────────────────────────────────────────────────────────┐
 │ Entry      cycle_orchestrator (daily) · unified_runner (one) │
 ├─────────────────────────────────────────────────────────────┤
-│ Data       native64 snapshot · historical PIT · columnar grid│
+│ Data       native64 · full-market columnar · PIT · ScoreGrid │
 ├─────────────────────────────────────────────────────────────┤
 │ Research   L0 archetypes → L1 hypotheses → L2 arms → L3 reflect│
 ├─────────────────────────────────────────────────────────────┤
@@ -108,12 +121,17 @@ lifts it automatically.
 ├─────────────────────────────────────────────────────────────┤
 │ Evidence   evidence.sqlite (transactional facts) · governance│
 ├─────────────────────────────────────────────────────────────┤
-│ Exit       JQ export · forward archive · data certification  │
+│ Exit       JQ export (frozen / live) · factor lib · retention│
 └─────────────────────────────────────────────────────────────┘
 ```
 
 Data flows one way: **data → research → search → evaluation → evidence → exit**. No layer may
 rewrite a frozen artifact upstream.
+
+> **v2.4 pool change**: the research window moved to the full-market columnar snapshot
+> (`fullmarket_columnar_2025d`, 5550 members / 485 sessions, ~5169 tradable after BSE removal),
+> replacing the native64 1212-session window. New pool means a new window — E1 pass rates, ICIR
+> and similar readings across windows are not directly comparable.
 
 ---
 
@@ -121,30 +139,43 @@ rewrite a frozen artifact upstream.
 
 ```
 e:\quant\
-├── fuxi_v1/                  # v2.0 kernel (research main path)
-│   ├── unified_runner.py     # single bounded workflow (source-keyed idempotency)
-│   ├── __main__.py           # CLI command family
-│   ├── campaign.py           # campaign loop / L1-L2 scheduling
-│   ├── search.py ga_ops.py dsl.py edits.py          # search layer
-│   ├── research_evaluation.py research_protocol.py  # E gates
-│   ├── evidence.py governance.py monitoring.py      # evidence layer
-│   ├── export.py jq_strategy.py forward_archive.py  # exit layer
-│   └── tests/
-├── scripts/                  # orchestration & ops
-│   ├── cycle_orchestrator.py # daily loop
-│   ├── rebuild_snapshot_1212.py
-│   ├── knowledge_card.py     # knowledge cards: init/add/list/promote/verify
-│   └── version_bump.py       # version ledger
-├── research/factor_alchemy/  # legacy v0.7 library (LLM client still reused)
-├── data/                     # raw data & snapshots (large, not committed)
+├── fuxi_v1/                    # research kernel (product version 2.7.0)
+│   ├── unified_runner.py       # single bounded workflow (source-keyed idempotency)
+│   ├── __main__.py             # CLI command family
+│   ├── campaign.py             # campaign loop / L1-L2 scheduling
+│   ├── search.py ga_ops.py dsl.py edits.py                # search layer
+│   ├── research_evaluation.py research_protocol.py        # E gates
+│   ├── acceptance.py final_admission.py manual_handoff.py # admission & handoff
+│   ├── execution.py budgets.py exec_semantics.py          # execution/budget/exec smoke criteria
+│   ├── holdings.py             # v2.7 holdings-count registration (top_n parameterized)
+│   ├── e3_baseline.py portfolio.py simulation.py monotonicity.py  # accounts/baselines/simulation
+│   ├── columnar.py datasets.py full_market_input.py full_market_support.py  # snapshots & data
+│   ├── horizon_adapt.py        # frequency adaptation (preferred_horizon scan)
+│   ├── shared_feedback.py operations.py                   # feedback & ops
+│   ├── evidence.py governance.py monitoring.py            # evidence layer
+│   ├── export.py jq_strategy.py forward_archive.py        # exit layer
+│   └── tests/                  # regression tests
+├── scripts/                    # orchestration & ops
+│   ├── cycle_orchestrator.py   # daily loop (production entry)
+│   ├── collect_sw_daily.py stage0_daily_update_v3.py      # data refresh
+│   ├── collect_second_source.py data_freshness_guard.py   # second source / freshness
+│   ├── daily_factor_hypothesis.py                         # daily factor hypotheses
+│   ├── knowledge_card.py       # knowledge cards: init/add/list/promote/verify
+│   ├── gen_jq_live_from_run.py # JQ live (the only artifact for upload/multi-year backtests)
+│   ├── fuxi_retention.py       # daily data retention (tiered)
+│   ├── build_full_market_snapshot.py rebuild_snapshot_1212.py  # snapshot builders
+│   └── version_bump.py         # version ledger
+├── factor_library/             # JQ factor library (ingest.py idempotent merge, local asset)
+├── research/factor_alchemy/    # legacy v0.7 library (LLM client still reused)
+├── data/                       # raw data & snapshots (large, not committed)
 │   ├── raw/
-│   ├── fuxi_unified/snapshots/
+│   ├── fuxi_unified/snapshots/ # incl. full-market columnar snapshot fullmarket_columnar_2025d
 │   └── version_registry.json
-├── reports/                  # decision-facing outputs (daily / audit / verdicts)
-├── ARCHITECTURE.md           # authoritative v2.0 architecture
-├── AGENTS.md                 # project rules and runtime discipline
-├── .env.example              # credential template (no real values)
-└── credentials.py            # unified credential loader (Tushare / JQ / WorldQuant)
+├── reports/                    # decision-facing outputs (daily / audit / verdicts)
+├── ARCHITECTURE.md             # authoritative architecture (§1.3 = version coordinates)
+├── AGENTS.md                   # project rules and runtime discipline
+├── .env.example                # credential template (no real values)
+└── credentials.py              # unified credential loader (Tushare / JQ / WorldQuant)
 ```
 
 ---
@@ -266,6 +297,33 @@ For real data pass `--input <snapshot path>`; optionally add `--llm`,
 | `python -m fuxi_v1 work-packages` / `blueprint` | Work-package & blueprint state |
 | `python scripts/version_bump.py --bump` | Register a version entry |
 
+### 5.7 Production daily loop (since v2.4)
+
+The daily closed loop is driven by `scripts/cycle_orchestrator.py`, chaining the seven stages:
+knowledge exploration → data collection → hypothesis proposal → factor generation & screening →
+backtest verification → experience accumulation → self-evolution feedback.
+
+```powershell
+# Windows: explicit serial mode + single-worker persistent pool (~2x speedup; total budget cap 70000s)
+$env:FUXI_CYCLE_PARALLEL='0'; $env:FUXI_V1_PERSISTENT_POOL='1'; $env:FUXI_V1_POOL_SIZE='1'
+python -X utf8 scripts\cycle_orchestrator.py run --refresh-data `
+  --snapshot data\fuxi_unified\snapshots\fullmarket_columnar_2025d\input.json `
+  --rounds 20 --candidates 4
+```
+
+Key points:
+
+- **Research window**: the full-market columnar snapshot (5550 members / 485 sessions, ~5169
+  tradable); the E1 t-hurdle and minimum detectable ICIR are computed by the orchestrator from
+  the actual window — never reuse the native64 (1212-session) values.
+- **Dual-form JQ output**: when `jq_candidate_allowed=True`, both a standalone **frozen replay**
+  (byte-identical to the bundle, parity only) and a **live** script
+  (`scripts/gen_jq_live_from_run.py`, full window 2021-01-01~2026-09-30) must be produced —
+  live is the only artifact for JoinQuant upload and multi-year backtests.
+- **Factor library**: new JQ candidates are merged idempotently into `factor_library/` (`ingest.py`).
+- **Daily retention**: after each loop, `python scripts\fuxi_retention.py --apply --tier all`
+  keeps evidence in tiers and removes regenerable artifacts.
+
 ---
 
 ## 6. Configuration
@@ -276,9 +334,10 @@ For real data pass `--input <snapshot path>`; optionally add `--llm`,
 |---|---|---|
 | `FUXI_V1_GA_OPS` | `on` | refine/combine use bounded GA; `off` reverts to single-leaf mutation |
 | `FUXI_V1_PARALLEL_CANDIDATES` | `off` | Evaluate candidates of a round in parallel |
-| `FUXI_V1_PERSISTENT_POOL` | `off` | Persistent worker pool reusing the snapshot cache |
-| `FUXI_V1_POOL_SIZE` | `2` | Pool size (4 recommended) |
+| `FUXI_V1_PERSISTENT_POOL` | `off` | Persistent worker pool reusing the snapshot cache (daily loop sets `1`) |
+| `FUXI_V1_POOL_SIZE` | `2` | Pool size (4 recommended; daily loop serial uses 1) |
 | `FUXI_V1_POOL_MAX_REQUESTS` | `8` | Requests per slot before recycle (40 recommended) |
+| `FUXI_V1_HORIZON_ADAPT` | `on` | Per-candidate rebalance-frequency adaptation (preferred_horizon scan, h20/h10, fallback h5); does not change E0–E4 gates, `off` keeps h5 |
 
 ### 6.2 Budget constants (in code, `fuxi_v1/ga_ops.py`)
 
@@ -350,7 +409,12 @@ t_hurdle = z(1 - alpha / (2 * max_trials))
 min_detectable_ICIR = t_hurdle / sqrt(n_sections)
 ```
 
-For a 1125-section research window, `max_trials` 80 gives t=3.42 and min detectable ICIR=0.102.
+For a 1125-section research window (native64 basis), `max_trials` 80 gives t=3.42 and min
+detectable ICIR=0.102.
+
+> **New window basis (since v2.4)**: the research window is the full-market columnar snapshot
+> (485 sessions); the t-hurdle and minimum detectable ICIR are computed by the orchestrator from
+> the actual window and recorded in the daily report — never reuse the native64 values.
 
 > **JQ is the only source of truth**: local IC may veto but never rank. Every JQ backtest must
 > report per-factor Rank IC/ICIR.
@@ -361,8 +425,13 @@ For a 1125-section research window, `max_trials` 80 gives t=3.42 and min detecta
 
 This section only states readings that have been actually checked:
 
-- **v2.7 is defined** (2026-12-08) and the E-gate research main path is usable; the engineering
-  ledger is registered up to v0.7.253.
+- **Current product version v2.7.0** (defined 2026-10-31, holdings-count registration; since v2.4
+  the research window is the full-market columnar snapshot); the E-gate research main path is
+  usable, and the engineering ledger is registered up to v0.7.253 (2026-11-29, 254 batch entries).
+- **The daily loop is in production**: the v2.4 seven-stage daily closed loop runs on a local
+  schedule at 08:00, serial + single-worker persistent pool (budget cap 70000s); JQ candidates
+  must deliver both a frozen standalone (parity) and a live script (the only artifact for
+  upload/multi-year backtests), and new factors are merged idempotently into `factor_library/`.
 - **The G channel (G0 legality precheck / G1 diagnostic routing / G2 account seats) is still in
   shadow validation** (P5 shadow). It writes facts only and takes part in no decision, which is
   why it is excluded from the `ARCHITECTURE.md` main path.
