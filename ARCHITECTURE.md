@@ -33,11 +33,11 @@
 
 | 坐标系 | 含义 | 载体 |
 |---|---|---|
-| v0.7.x | 旧伏羲的工程迭代账本（逐批提案） | `data/version_registry.json` |
-| v1.0 | `fuxi_v1` kernel 语义版本 | `fuxi_v1/__init__.py` |
-| **v2.0** | **本文档描述的产品定版**（融合 v0.7 + v1.0 + v1.1 影子验收层） | 本文件 |
+| v0.7.x | 旧伏羲的工程迭代账本（逐批提案编号，当前 v0.7.231） | `data/version_registry.json` |
+| **v2.x** | **产品版本 = `fuxi_v1` kernel 语义版本**（v2.0 于 2026-10-18 定版；此后 v2.1 慢循环/E1 分段、v2.2 量纲语法/GFlowNet、v2.3 E3 三层基线/JQ 导出修复、v2.4 全市场列式快照/治理容量/D1-D3 修复、v2.5 成交价模型去 tick 单向量化、v2.6 聚宽侧 5bp 冲击改金额台账（平台滑点置 0 + `nav_net` 通道）；**当前 2.6.0**） | `fuxi_v1/__init__.py` 的 `__version__` |
+| v2.0 | 本文档描述的产品架构基线（七层结构、E0–E5 判定口径），不随 minor 递增重写 | 本文件 |
 
-三者并存不冲突：v2.0 是产品版本，v0.7.x 是内部工程批次编号。
+三者并存不冲突：v2.x 是产品版本，v0.7.x 是内部工程批次编号。查当前产品版本一律读 `fuxi_v1.__version__`，不要引用本文档的历史快照。
 
 ---
 
@@ -390,6 +390,8 @@ for round_index in range(rounds):
 | `FUXI_V1_PERSISTENT_POOL` | `off` | 持久 worker 池（M2），复用快照缓存 |
 | `FUXI_V1_POOL_SIZE` | `2` | 池大小（推荐 4） |
 | `FUXI_V1_POOL_MAX_REQUESTS` | `8` | 每 slot 处理多少请求后 recycle（推荐 40） |
+| `FUXI_E2_DELIVERED_BYPASS` | `enforce` | 2026-11-14：E2 准入端「已交付/已回传 JQ 清单」旁路；`enforce` 命中即拒（`delivered_jq_repeat`，不进 pool）、`shadow` 只标注、`off` 回退旧行为 |
+| `FUXI_JQ_DUAL_TRACK_GATE` | `enforce` | 2026-11-12：JQ 回传双轨门控；`enforce` IC 轨与组合轨须同时通过才记 `jq_verified`/自动入库、`shadow` 只告警、`off` 回退 PnL-only |
 
 ### 6.3 类型系统开关（types_core，2026-10-21）
 
@@ -484,7 +486,6 @@ data/
 | **v2.0** | 2026-10-18 | 产品定版：快照 hash 抽样修复、GA 默认 on、M1/M2 提速 3.2x、E1 通过率 22–25% |
 | **v2.1** | 2026-10-20 | 慢循环落地 + E1 单调性/适用性/regime/市值分段 + 预算提速 |
 | **v2.2** | 2026-10-21 | 量纲语法系统（types_core）+ GFlowNet 生产臂（第 6 臂）+ factor_mining 旁挂库 |
-| **v2.3** | 2026-10-30 | E3 三层基线（同 archetype 匹配控制 + 随机零分布）+ 裸字段拦截 + JQ 导出修复（collections.Mapping / factor_ranks） |
 
 详细工程批次见 `CHANGELOG.md` 与 `data/version_registry.json`。
 

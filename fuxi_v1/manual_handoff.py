@@ -10,6 +10,7 @@ from .evidence import now
 from .campaign import write_new
 from .artifacts import verify
 from .operations import operate, reviewed_files
+from .exec_semantics import channel_advisory
 
 ACCOUNT_FIELDS=['signal','target_weights','orders','holdings','cash','receivables','nav']
 
@@ -25,6 +26,11 @@ def prepare(store, spec):
     require(result['strategy_ir']['ir_hash']==receipt['ir_hash'],'handoff strategy identity changed')
     generated=operate(store,'compile-jq',spec)
     root=Path(generated['bundle_path'])
+    strategy=result['strategy_ir']['strategy']
+    # P-20261126-001 (L1 警示字段): 通道建议纯元数据、不构成裁决。factor class 无法从
+    # evaluation.json 可靠推断时由操作方显式传入，缺省 other（默认当日通道）。
+    factor_class=spec.get('exec_channel_class') or 'other'
+    advisory=channel_advisory(factor_class,strategy.get('rebalance_sessions'))
     metadata={'schema_version':'fuxi.manual_jq_handoff.1','research_receipt':spec['research_receipt'],
               'source_bundle':str(source),'source_manifest_hash':source_manifest['manifest_hash'],
               'source_evaluation_hash':digest(result),'ir_hash':receipt['ir_hash'],
@@ -33,7 +39,11 @@ def prepare(store, spec):
               'upload_mode':'user_manual_upload_to_JQ_backtest','returned_result_required':True,
               'account_fields':ACCOUNT_FIELDS,'first_JQ_requires_E5':False,'observed_on_jq':False,
               'investment_certification':receipt.get('investment_certification'),
-              'QMT_orders_enabled':False,'live_execution_allowed':False}
+              'QMT_orders_enabled':False,'live_execution_allowed':False,
+              'exec_channel_class':factor_class,
+              'exec_channel_freq':strategy.get('rebalance_sessions'),
+              'exec_gap_hat':advisory['gap_hat_pp'],
+              'exec_channel_advisory':advisory}
     # Keep new operator files outside the sealed compiler bundle.
     handoff=Path(spec['output_root']).resolve()/('handoff_'+digest(metadata))
     write_new(handoff/'HANDOFF.json',metadata)
@@ -48,7 +58,10 @@ def prepare(store, spec):
     write_new(handoff/'UPLOAD.md',('上传 '+str(root/'jq_strategy.py')+' 到聚宽历史回测。保留原始日志和回测导出；'
        '填写 RETURN_TEMPLATE.json 后运行 work-packages return-jq。收益摘要用于研究反馈，'
        '正式对拍还需逐日 signal/target_weights/orders/holdings/cash/receivables/nav。'
-       '首次JQ无需E5；本包没有QMT或实盘权限。\n').encode('utf8'))
+       '首次JQ无需E5；本包没有QMT或实盘权限。'
+       '执行通道（P-20261126-001 警示）：exec_channel_class=reversal 且 5日调仓的候选，'
+       '建议按双通道（当日/T+1）各提交一份回测并在 RETURN_TEMPLATE 中标注，供 E5 前瞻验收'
+       '附双通道 A/B 证据；其余类别默认当日通道。exec_gap_hat 仅警示，不构成自动裁决。\n').encode('utf8'))
     return {**generated,'handoff_path':str(handoff),'new_qualification_granted':False,
             'observed_on_jq':False,'first_JQ_requires_E5':False}
 
@@ -82,11 +95,34 @@ def ingest(store, spec):
            'observed_on_jq':True,'jq_run_id':observed['jq_run_id'],'ir_hash':handoff['ir_hash'],
            'fields':ACCOUNT_FIELDS,'expected_rows':expected['rows'],'observed_rows':observed['rows'],
            'tolerance':spec.get('tolerance',1e-8)})
+    # P-20261126-001 (L2 冒烟判据): 回传侧 delta-order 语义核对。零裁决——违反只记录，
+    # 不改变 import-jq-parity 的结果。
+    smoke=_exec_semantics_report(expected,observed)
     return {**result,'feedback_record_id':store.append('manual_JQ_return',{
              'handoff_hash':digest(handoff),'raw_observation_hash':digest(observed),
              'jq_run_id':observed['jq_run_id'],'comparison':result,'summary':observed.get('summary'),
-             'summary_is_not_parity':True,'automatic_candidate_revision':False}),
-             'live_execution_allowed':False}
+             'summary_is_not_parity':True,'automatic_candidate_revision':False,
+             'exec_semantics':smoke}),
+             'live_execution_allowed':False,'exec_semantics':smoke}
+
+
+def _exec_semantics_report(expected, observed):
+    """P-20261126-001: delta-order smoke checks on returned rows (record-only)."""
+    from .exec_semantics import smoke_delta_order
+    strategy=(expected.get('strategy_ir') or {}).get('strategy') or {}
+    top_n=strategy.get('top_n')
+    if top_n is None:
+        return {'smoke_pass':None,'checks':[],'violations':[],
+                'note':'top_n unavailable; smoke skipped'}
+    rows=observed.get('rows')
+    if not isinstance(rows,list):
+        return {'smoke_pass':None,'checks':[],'violations':[],
+                'note':'observed rows unavailable; smoke skipped'}
+    nav_ref=None
+    erows=expected.get('rows')
+    if isinstance(erows,list) and erows and isinstance(erows[0],dict):
+        nav_ref=erows[0].get('nav')
+    return smoke_delta_order(rows,top_n,nav_ref=nav_ref)
 
 
 def investment_signoff(store, spec):

@@ -385,9 +385,40 @@ class ColumnarLabels:
     def __init__(self, payload, snapshot):
         require(payload.get('schema_version') == LABEL_SCHEMA, 'columnar labels schema mismatch')
         require(payload['feature_snapshot_hash'] == snapshot.hash, 'columnar label lineage mismatch')
-        self.payload, self.snapshot = payload, snapshot
         sessions, instruments, shape = _calendar(payload)
         require(sessions == snapshot.sessions and instruments == snapshot.instruments, 'label axes mismatch')
+        values = read_array(payload['arrays']['values'], shape, 'f')
+        status = read_array(payload['arrays']['status'], shape, 'iu')
+        self._init(snapshot, payload, sessions, instruments, values, status)
+
+    @classmethod
+    def from_arrays(cls, snapshot, market, horizon, values, status, mature_at, execution_contract_hash):
+        """Build columnar labels from in-memory arrays (transient horizon scan).
+
+        The hash binds the array content bytes (sha256) rather than a file path,
+        so a re-materialisation at h=10/20 stays content-addressed without writing
+        npy artifacts to disk.
+        """
+        import hashlib as _hl
+        values = np.asarray(values); status = np.asarray(status)
+        def _ref(arr):
+            return {'sha256': _hl.sha256(np.ascontiguousarray(arr).tobytes(order='C')).hexdigest(),
+                    'dtype': arr.dtype.str, 'shape': list(arr.shape)}
+        spec = {'definition': 'next-session raw open to horizon-session raw close; corporate-action spans excluded; price proxy, no transaction costs',
+                'horizon_sessions': horizon, 'execution_contract_hash': execution_contract_hash,
+                'kind': 'prediction_proxy', 'price_basis': 'declared_in_definition'}
+        payload = {'schema_version': LABEL_SCHEMA, 'feature_snapshot_hash': snapshot.hash,
+                   'sessions': snapshot.sessions, 'instruments': snapshot.instruments,
+                   'arrays': {'values': _ref(values), 'status': _ref(status)},
+                   'status_codes': {'absent': 0, 'valid': 1, 'data_insufficient': 2, 'not_mature': 3, 'invalid': 4},
+                   'mature_at': mature_at, 'evidence_namespace': market.manifest_payload.get('market_hash'),
+                   'label_spec': spec}
+        self = cls.__new__(cls)
+        self._init(snapshot, payload, snapshot.sessions, snapshot.instruments, values, status)
+        return self
+
+    def _init(self, snapshot, payload, sessions, instruments, values, status):
+        self.payload, self.snapshot = payload, snapshot
         self.day_indices = {d: i for i, d in enumerate(sessions)}
         spec = payload['label_spec']; self.horizon = spec['horizon_sessions']
         require(set(spec) == {'definition','horizon_sessions','execution_contract_hash','kind','price_basis'}
@@ -397,8 +428,10 @@ class ColumnarLabels:
         require(payload['status_codes'] == {'absent':0, 'valid':1, 'data_insufficient':2, 'not_mature':3, 'invalid':4},
                 'columnar label status codes differ')
         self.status_names = {v:k for k,v in payload['status_codes'].items()}
-        self.values = read_array(payload['arrays']['values'], shape, 'f')
-        self.status = read_array(payload['arrays']['status'], shape, 'iu')
+        self.values = values
+        self.status = status
+        require(tuple(self.values.shape) == (len(sessions), len(instruments)) == tuple(self.status.shape),
+                'columnar label array shape mismatch')
         require(bool((self.status <= 4).all()), 'unknown label status')
         require(bool(np.array_equal(np.isfinite(self.values), self.status == 1)), 'label status/value inconsistency')
         require(not bool(((self.status > 0) & ~snapshot.membership).any()), 'label outside declared universe')
@@ -606,6 +639,57 @@ class ColumnarMarket(Mapping):
 
 def hydrate_market(payload):
     return ColumnarMarket(payload) if payload.get('schema_version')==MARKET_SCHEMA else payload
+
+
+def materialize_labels_columnar(snapshot, market, horizon):
+    """Re-materialise prediction_proxy labels at an arbitrary horizon from columnar arrays.
+
+    Bit-mirrors the certified h=5 label build in ``full_market_input.py``:
+    entry = next-session open, exit = horizon-session close, corporate-action
+    spans excluded, entry not paused, exit mark = observed_close. Returns an
+    in-memory ``ColumnarLabels`` so the columnar evaluation path (``values_at``)
+    is used, never the legacy row adapter (``data.Labels`` has no ``values_at``).
+    """
+    require(type(horizon) is int and horizon > 0, 'invalid label horizon')
+    require(isinstance(snapshot, ColumnarSnapshot), 'columnar snapshot required')
+    require(isinstance(market, ColumnarMarket), 'columnar market required')
+    membership = snapshot.membership
+    n = len(snapshot.sessions)
+    shape = membership.shape
+    open_arr = market.numeric['open']
+    close_arr = market.numeric['close']
+    corp_known = market.status['corporate_action_known']
+    paused = market.status['paused']
+    mark_source = market.categorical['mark_source']
+    observed_close_idx = next(int(k) for k, v in market.category_values['mark_source'].items()
+                              if v == 'observed_close')
+    # Corporate-action event presence, keyed by (ex_date, instrument) — identical
+    # to full_market_input.build_full_market_input's event_present construction.
+    event_present = np.zeros(shape, bool)
+    session_index = {d: i for i, d in enumerate(snapshot.sessions)}
+    code_index = snapshot._codes
+    for term in market.manifest_payload.get('action_terms', ()):
+        ex, ins = term.get('ex_date'), term.get('instrument')
+        if ex in session_index and ins in code_index:
+            event_present[session_index[ex], code_index[ins]] = True
+    label_values = np.full(shape, np.nan)
+    label_status = np.zeros(shape, np.uint8)
+    mature_at = [None] * n
+    for i in range(n - horizon - 1):
+        a, b = i + 1, i + horizon + 1
+        present = membership[i]
+        entry, exit_mark = open_arr[a], close_arr[b]
+        event_free = corp_known[a:b + 1].all(axis=0) & ~event_present[a:b + 1].any(axis=0)
+        complete = present & np.isfinite(entry) & (entry > 0) & np.isfinite(exit_mark) & event_free
+        complete &= (paused[a] == 0)
+        complete &= (mark_source[b] == observed_close_idx)
+        label_status[i, present] = 2
+        label_status[i, complete] = 1
+        label_values[i, complete] = exit_mark[complete] / entry[complete] - 1
+        mature_at[i] = snapshot.sessions[b] + 'T18:00:00+08:00'
+    execution_contract_hash = digest(market.manifest_payload['execution'])
+    return ColumnarLabels.from_arrays(snapshot, market, horizon, label_values, label_status,
+                                      mature_at, execution_contract_hash)
 
 
 def populate_research_context(context,market):

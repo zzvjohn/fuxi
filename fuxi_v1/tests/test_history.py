@@ -205,5 +205,40 @@ class HistoryTests(unittest.TestCase):
         # baseline_run 写缓存，故 cache 由 3 降为 2。核心契约（两次调用 readout 一致）不变。
         self.assertEqual(a,b);self.assertEqual(len(cache),2)
 
+    def test_holdings_registration_and_resolution_are_recorded(self):
+        """top_n 登记核对与 R/A/B 分辨率读数必须出现在 E3 diagnostics，且默认不改判定。"""
+        from fuxi_v1.research_evaluation import evaluate_candidate
+        from fuxi_v1.search import generate,node
+        from fuxi_v1.data import Labels
+        from fuxi_v1 import holdings as H
+        p=_two_exchange_campaign(65,6);s=Snapshot(p['snapshot']);labels=Labels(p['labels'],s)
+        candidate=generate(s.payload['fields'],arm='fixed',count=1,seed=1)[0]
+        scores=evaluate_ast(candidate['canonical_ast'],s)
+        baseline=evaluate_ast(node('rank',node('return',{'field':'close'},window=20)),s)
+        request={'research_start':s.sessions[30],'research_end':s.sessions[-1],'block_length':6,'alpha':.05,
+                 'max_trials':3,'bootstrap_replicates':99,'minimum_net_increment_daily':0.,
+                 'cost_stress_multiplier':2.,'capacity_stress_multiplier':.5,
+                 'research_gate_version':'history_research_v2',
+                 'block_grid':[6,12,24],
+                 'screen_rules':{'screen_min_pairs':10,'screen_min_sessions':120,'screen_pair_coverage':.8,
+                                 'screen_positive_year_fraction':.6,'screen_positive_exchange_count':2}}
+        policy={'request':request,'minimum_effective_sections':2,'policy_hash':'test'}
+        # 刻意登记一个远大于声明 top_n=6 的值：容量下界 AUM/(5%*ADV) = 20000
+        registration=H.pool_registration(aum=1e9,participation_cap=.05,adv_median=1e6,
+                                         sigma_active=.05,rho_active=.1,periods=40,target_effect=.5)
+        self.assertNotEqual(registration['registered_top_n'],6)
+        result=evaluate_candidate(candidate,scores,baseline,s,labels,p['market'],policy,
+                                  p['research_clock'],holdings_registration=registration)
+        e3=next(e for e in result['evaluations'] if e['stage']=='E3')
+        check=e3['diagnostics']['holdings_registration']
+        self.assertFalse(check['match'])
+        self.assertEqual(check['registered_top_n'],registration['registered_top_n'])
+        self.assertEqual(check['reason_code'],'top_n_differs_from_registration')
+        ident=e3['diagnostics']['selection_identifiability']
+        for key in ('R_readable','A_relative','B_absolute','plateau','median_distinct_scores'):
+            self.assertIn(key,ident)
+        # 默认 FUXI_TOP_N_PROTOCOL=note：只记录，不产生任何判定变更
+        self.assertNotIn('top_n_protocol',e3['diagnostics'])
+
 
 if __name__=='__main__':unittest.main()

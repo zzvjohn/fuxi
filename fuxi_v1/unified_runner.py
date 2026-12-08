@@ -22,7 +22,7 @@ from .artifacts import code_manifest
 from .effective_config import collect_effective_config
 
 SCHEMA='fuxi.unified_run.1'
-DEFAULT_LIMITS={'max_rounds':40,'max_candidates':80,'max_worker_seconds':800,
+DEFAULT_LIMITS={'max_rounds':40,'max_candidates':80,'max_worker_seconds':850,
                 'max_total_seconds':70000,'max_memory_mb':2048,
                 'max_external_requests':30,'max_llm_calls':12,'max_output_tokens':24000}
 
@@ -67,12 +67,22 @@ def normalize_request(root, request):
     actual=file_sha(source)
     require(value.get('input_sha256')==actual,'input SHA256 must be explicitly frozen and match')
     payload=load_json(source)
+    snapshot_schema=payload.get('snapshot',{}).get('schema_version')
+    # P-20261030-003: 全市场列式快照（fuxi.columnar_snapshot.1）接入统一闭环。
+    # 原适配器只认行式 fuxi.snapshot.2，列式在入口第一行即被拒 → 每日闭环只能退回
+    # native64 行式快照，JQ 生成侧 instruments 恒为 64 只（不是全市场选股）。
+    # 列式档位与行式同受 exposure 声明、冻结哈希、预算上限约束，不新增写入或下单权限；
+    # 全市场执行块仍必须走 execution_options 的显式契约，不接受缺省。
     require(payload.get('schema_version')=='fuxi.campaign_input.1' and
-            payload.get('snapshot',{}).get('schema_version')=='fuxi.snapshot.2' and
+            snapshot_schema in {'fuxi.snapshot.2','fuxi.columnar_snapshot.1'} and
             payload['snapshot'].get('exposure')=='research_exposed',
-            'first unified adapter requires a frozen revision-aware historical input')
+            'unified adapter requires a frozen revision-aware historical input (row or columnar)')
     from .full_market_support import execution_options
-    require(execution_options(payload) is None,'full-market execution needs a separately bounded adapter')
+    full_options=execution_options(payload)
+    if snapshot_schema=='fuxi.snapshot.2':
+        require(full_options is None,'full-market execution needs the columnar adapter')
+    else:
+        require(payload['snapshot'].get('instruments'),'columnar input must declare its instrument axis')
     require(file_sha(source)==actual,'input changed during validation')
     require(type(value['rounds']) is int and 1<=value['rounds']<=50
             and type(value['candidates_per_round']) is int and 1<=value['candidates_per_round']<=10,'invalid search bound')

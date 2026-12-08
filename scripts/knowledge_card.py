@@ -25,6 +25,7 @@
 import argparse
 import hashlib
 import json
+import re
 import sys
 from collections import Counter
 from datetime import datetime, date
@@ -68,14 +69,23 @@ def _refine_fundamental(formula, text):
         return "size"
     if "asset_growth" in f:
         return "investment"
+    # 资产增长异象（Cooper-Gulen-Schill 2008）：total_assets 自身紧跟增长算子
+    # （.pct_change/.shift/.diff）→ investment，须先于下方静态 total_assets
+    # （如 cash/total_assets 财务结构、F-Score 里 cfo>roa*total_assets 的静态比值）
+    # 的 quality 判定，避免误归质量族。
+    if re.search(r"total_assets['\]]*\.(pct_change|shift|diff)", f):
+        return "investment"
     if "operating_profitability" in f:
         return "profitability"
     if "rd_expense" in f or ("shift" in f and ("revenue" in f or "net_income" in f)):
         return "growth"
     if "total_debt" in f:
         return "quality"  # 杠杆率：先于 total_equity 判，避免误入价值族
-    if any(t in f for t in ("pb", "ps_ttm", "book_to_market", "dividend", "ncav",
-                            "current_assets", "total_equity")):
+    # 🔴 "pb" 须用词边界：裸子串会命中 "groupby"（grou-PB-y），把 groupby 类
+    # 收益率卡误判为市净率价值族（2026-10-25 批量错标 15 张的根因）。
+    if re.search(r"\bpb\b", f) or any(t in f for t in ("ps_ttm", "book_to_market",
+                                                       "dividend", "ncav", "current_assets",
+                                                       "total_equity")):
         return "value"
     if any(t in f for t in ("cash", "accrual", "capex",
                             "operating_cash_flow", "total_assets", "operating_income")):
@@ -113,6 +123,14 @@ def classify_card(card):
     f = formula.lower()
     if any(t in f for t in ("volume", "amount", "corr")):
         return "price_volume"
+    # 2b. formula-first：收益统计效应（彩票极值、年度季节）
+    # MAX 彩票效应 = 收益字段(ret)的滚动最大日收益（右尾极值/偏度）。用字段+算子
+    # 精确区分，避免误伤：close.rolling(252).max()=52周高点(价格动量)、
+    # ret.rolling(21).std()=IVOL(特质波动率，其 rationale 同样提「彩票偏好」)。
+    if ("['ret']" in f or "'ret'" in f) and "rolling" in f and ".max()" in f:
+        return "distribution"
+    if any(t in f for t in ("shift(252)", "shift(250)", "shift(12)")):
+        return "momentum"       # 年度季节效应：同月收益持续性 → 时间序列动量
     # 3. 语义兜底：24-archetype 关键词
     archetypes, unclassified = load_archetypes()
     return archetype_of({"label": title, "economic_rationale": rationale, "paradigm": ""},
@@ -128,19 +146,50 @@ def archetype_zh(arch):
     return zh.get(arch, arch)
 
 
+def _mechanism_key(card, proposal=None):
+    """机制指纹：优先取知识卡 required_fields（干净的数据字段集合），
+    退回 formula_pandas 规范化字符串。用于「亚族级 / mechanism 相似度去重」——
+    同 archetype 内相同字段集合的重复派生才计入同一配额位，避免粗粒度族头数
+    把同族不同机制（如 PB vs PS vs B/M）互相阻塞。
+    """
+    fields = None
+    if card:
+        rf = (card.get("mechanism") or {}).get("required_fields") or []
+        fields = tuple(sorted(str(f) for f in rf if str(f).strip()))
+    if not fields:
+        formula = None
+        if proposal is not None:
+            formula = proposal.get("formula_pandas")
+        elif card is not None:
+            formula = (card.get("mechanism") or {}).get("formula_pandas")
+        if formula:
+            norm = " ".join(str(formula).split()).lower()
+            norm = norm.replace(".rank(pct=true)", "")
+            fields = (norm,)
+    return "|".join(fields) if fields else ""
+
+
 def _family_counts(store, proposals):
-    """card 派生提案按 archetype 计数（提案缺 archetype 时回查卡片）。"""
+    """card 派生提案按 (archetype, mechanism) 计数（卡为权威，缺卡回退提案字段）。
+
+    计数粒度从粗 archetype 下沉为「亚族级」：同 archetype 内按机制指纹
+    （required_fields 字段集合）去重，防止同一机制反复派生挤占配额，
+    同时不让同族不同机制互相阻塞。
+    """
     cnt = Counter()
     card_by_id = {c.get("card_id"): c for c in store["cards"]}
     for p in proposals:
         if p.get("source_proposal") != "KNOWLEDGE-CARD":
             continue
-        arch = p.get("archetype")
-        if arch is None:
-            card = card_by_id.get(p.get("knowledge_card_id"))
-            arch = (card or {}).get("archetype")
-        if arch:
-            cnt[arch] += 1
+        card = card_by_id.get(p.get("knowledge_card_id"))
+        # 卡是权威来源（reclassify 后 archetype 已修正）；提案 archetype 只是 promote
+        # 时快照，历史上可能因 classify 旧版而错分（如 2026-10-25 批量错标 value）。
+        # 卡缺失时才退回提案字段。
+        arch = (card or {}).get("archetype") or p.get("archetype")
+        if not arch:
+            continue
+        mech = _mechanism_key(card, p)
+        cnt[(arch, mech)] += 1
     return cnt
 
 
@@ -342,15 +391,17 @@ def cmd_promote(args):
     proposals = _read(PROPOSALS, {"proposals": []})
     rows = proposals.setdefault("proposals", [])
     card_arch = card.get("archetype") or classify_card(card)
-    # 跨族配额：card 派生候选按 archetype 计数，防止单族泛滥（低波/反转簇集中）。
+    # 跨族配额：按 (archetype, mechanism) 亚族级计数，防止同族同机制泛滥（低波/反转簇集中）。
     if args.max_per_family is not None and args.max_per_family > 0:
         counts = _family_counts(store, rows)
-        cur = counts.get(card_arch, 0)
+        mech_key = _mechanism_key(card)
+        cur = counts.get((card_arch, mech_key), 0)
         if cur >= args.max_per_family:
             print(json.dumps({"status": "quota_blocked",
                               "archetype": card_arch, "archetype_zh": archetype_zh(card_arch),
+                              "mechanism_key": mech_key,
                               "family_count": cur, "max_per_family": args.max_per_family,
-                              "reason": "该族已派生 %d 个候选，达跨族配额上限 %d" % (cur, args.max_per_family)},
+                              "reason": "该族该机制已派生 %d 个候选，达亚族级配额上限 %d" % (cur, args.max_per_family)},
                              ensure_ascii=False, indent=2))
             return 0
     name = args.name or ("kc_" + card["card_id"].split("_", 1)[1])

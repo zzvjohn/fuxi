@@ -95,18 +95,31 @@ def _null_count():
     return n
 
 
+def null_key(snapshot, market, request, *, top_n, rebalance_sessions, engine=None):
+    """Identity of one null distribution: dataset × execution × axes × **engine**.
+
+    P-20261031-004：原口径只把 snapshot/market/axes 放进 key，漏了引擎本身。成交价模型
+    一变（如 v2.5 去掉 tick 单向量化），同一个 key 下的零分布就是另一台引擎算出来的，
+    缓存命中即静默串味——而 E3 的 null floor 恰恰是拿候选与这组零账户比绝对收益。
+    引擎版本必须进 key，否则「每个 vintage 一份不可变参照」这句话在引擎变化时是假的。
+    """
+    from . import __version__ as engine_version
+    return digest([snapshot.hash, digest(market.get("execution", {})), NULL_SEED, _null_count(),
+                   top_n, rebalance_sessions, request.get("research_start"),
+                   request.get("research_end"), engine or engine_version])
+
+
 def null_distribution_returns(snapshot, market, request, *, top_n, rebalance_sessions):
     """Deterministic random-null account total returns (immutable per vintage).
 
     The distribution is cached in-process keyed by the frozen snapshot/market
-    identity + the account axes, so every candidate in the same campaign vintage
-    shares one null reference and it is computed at most once per worker process.
-    Raw-level-exposure random factors are excluded: their account return is a
-    size/price tilt, not a legitimate alpha placebo.
+    identity + the account axes **+ the engine version**, so every candidate in the
+    same campaign vintage shares one null reference and it is computed at most once
+    per worker process. Raw-level-exposure random factors are excluded: their
+    account return is a size/price tilt, not a legitimate alpha placebo.
     """
     execution_hash = digest(market.get("execution", {}))
-    key = digest([snapshot.hash, execution_hash, NULL_SEED, _null_count(), top_n,
-                  rebalance_sessions, request.get("research_start"), request.get("research_end")])
+    key = null_key(snapshot, market, request, top_n=top_n, rebalance_sessions=rebalance_sessions)
     cached = _NULL_CACHE.get(key)
     if cached is not None:
         return cached
@@ -134,6 +147,27 @@ def null_distribution_returns(snapshot, market, request, *, top_n, rebalance_ses
     # in degenerate fieldsets; a smaller but non-empty reference is still usable.
     _NULL_CACHE[key] = returns
     return returns
+
+
+def tie_expansion(scores, top_n):
+    """第 ``top_n`` 名分数上并列组的大小 —— 选择可识别性的直接度量。
+
+    2026-10-31 实证：`neg(rank(div(std(close,2),mean(close,2))))` 的极端值是一整块
+    「两日价格不动」的并列平台（std=0 → CV=0 → rank 同值），`equal_rank_ties_prorata`
+    把声明 top_n=6 的组合扩成 min/med/max = 6/128/293 只。同一因子换 8 个确定性
+    tie-break 种子，全窗口总收益在 -16.2% ~ +96.3% 之间摆动，E3 分位 0.19~1.00 ——
+    即「买哪 6 只」完全没被识别，经济读数不能作为接受依据。
+
+    返回值 = 分数 ≥ 第 top_n 名的只数（严格大于者 + 并列者）。它是诊断量：
+    目前只记录、不改 E3 判定；把「平台过大 → 不可识别」写成门是另一个提案。
+    """
+    vals = sorted((v for v in scores.values() if v is not None), reverse=True)
+    if not vals:
+        return 0
+    if len(vals) < top_n:
+        return len(vals)
+    cutoff = vals[top_n - 1]
+    return sum(1 for v in scores.values() if v is not None and v >= cutoff)
 
 
 def null_percentile(candidate_total_return, null_returns):

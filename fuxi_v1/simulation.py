@@ -1,6 +1,6 @@
 """Native next-session execution under explicit research assumptions and market evidence."""
 
-from decimal import Decimal, ROUND_FLOOR, ROUND_CEILING
+from decimal import Decimal, ROUND_FLOOR, ROUND_CEILING, ROUND_HALF_UP
 from .account import Account, money
 from .contracts import digest, require, timestamp, finite, MARKET_CONTENT_EXCLUSIONS
 from .portfolio import target_weights
@@ -197,8 +197,16 @@ def run_account(ir, market, *, cost_multiplier=1., participation_multiplier=1., 
                         slip = money(execution["slippage_bps"])*money(str(cost_multiplier))/Decimal(10000)
                         price = money(str(bar["open"]))* (1+slip if side == "buy" else 1-slip) if reason is None else None
                         if price is not None and not rules[code].get('legacy'):
-                            tick=money(rules[code]['tick'])
-                            price=(price/tick).to_integral_value(rounding=ROUND_CEILING if side=='buy' else ROUND_FLOOR)*tick
+                            # P-20261031-002: a market-order fill is the volume-weighted average of
+                            # the session's prints, not a limit price, so it need not sit on the
+                            # minimum price increment. Quantizing it with ROUND_CEILING (buy) /
+                            # ROUND_FLOOR (sell) turned the declared 5bp into a forced adverse
+                            # 25-50bp on 2-4 yuan names (measured 40.1bp/side over the fullmarket
+                            # window, 0 negative observations) and made cost_multiplier stress runs
+                            # meaningless, because the artifact scaled with the multiplier too.
+                            # Keep the average price at 1/100 tick; the tick stays the unit of the
+                            # quantity contract and of the price-limit rejection below.
+                            price = price.quantize(Decimal("0.0001"), rounding=ROUND_HALF_UP)
                         if price is not None and not unlimited and (price > money(str(bar["up_limit"])) or price < money(str(bar["down_limit"]))):
                             reason = "slipped_price_outside_limits"
                         requested = amount
@@ -313,5 +321,14 @@ def run_account(ir, market, *, cost_multiplier=1., participation_multiplier=1., 
                                       "tradability_certified": market.get("tradability_certified"),
                                       "snapshot_hash": market.get("certification_snapshot_hash")},
             "assumptions": execution,
+            # P-20261031-002: structured marker so a reading can be attributed to the price
+            # model that produced it. Before this field existed, both the adversarial tick
+            # quantization and the corrected average price were indistinguishable in the
+            # stored evidence, which is exactly why the artifact survived eleven campaigns.
+            "execution_price_model": {"schema_version": "fuxi.execution_price_model.1",
+                                      "fill_price": "slipped_reference_average",
+                                      "tick_quantization": "none",
+                                      "price_resolution": "0.0001",
+                                      "slippage_bps": execution["slippage_bps"]},
             **({'restricted_policy_hash':restricted_policy['policy_hash'],'restricted_scenario':restricted_scenario,
                 'restricted_evidence_scope':'conditional_research_only','formal_eligibility':False} if restricted is not None else {})}

@@ -166,7 +166,9 @@ def _forge_parse_failure_reason(formula: str) -> Optional[str]:
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent.parent))
 
-from experience_memory import ExperienceMemory, get_memory, _norm_engine
+from experience_memory import (ExperienceMemory, get_memory, _norm_engine,
+                               jq_dual_track_passed, jq_dual_track_mode,
+                               _legacy_jq_pnl_passed)
 
 # ── P-20260918-004: Forge DSL 翻译层单一真源 (叶子模块, 无循环导入) ──
 #    保留下面的旧名别名 ⇒ 全部既有调用点零改动。
@@ -3986,6 +3988,7 @@ class RalphLoop:
     def _mab_record_result(
         self, direction_name: str, jq_return: float, jq_sharpe: float,
         streak: int = 0, evidence: Optional[Dict] = None,
+        batch_returns: Optional[list] = None, ledger_path=None,
     ):
         """M1(2026-09-26): 「已验证经济事件→奖励」的**唯一通道**（薄封装）。
 
@@ -4006,7 +4009,8 @@ class RalphLoop:
             ev["value"] = jq_return
         res = consume_verified_reward(
             self.mab, direction_name, evidence=ev,
-            jq_return=jq_return, jq_sharpe=jq_sharpe, streak=streak)
+            jq_return=jq_return, jq_sharpe=jq_sharpe, streak=streak,
+            batch_returns=batch_returns, ledger_path=ledger_path)
         if res.get("status") == "no_arms":
             print(f"  [MAB] ⚠️ JQ 奖励无对应臂: {direction_name!r} "
                   f"(reward={res.get('reward')} 未写回; mode={res.get('mode')}) — "
@@ -5302,6 +5306,16 @@ class RalphLoop:
             "composite_return": float,   # %
             "composite_sharpe": float,
             "composite_maxdd": float,    # %
+            # ── P1 (2026-11-05): provenance 块 (可选但推荐, 供负面记忆证据治理) ──
+            # 无出处不铸 hard 的依据链: 独立实验指纹 = sha256(config_hash|data_snapshot|
+            # code_version|归一化公式)。缺失时退化为内容派生 (公式|收益|sharpe)。
+            "experiment": {
+                "snapshot_hash": str,    # 数据快照指纹
+                "code_version": str,     # 代码版本 (如 sha256 前 8 位)
+                "config_hash": str,      # 配置指纹
+                "start": str,            # 回测区间起 (ISO date)
+                "end": str,              # 回测区间止 (ISO date)
+            },
             "factors": [
                 {
                     "factor_name": str,
@@ -5316,7 +5330,8 @@ class RalphLoop:
                     "jq_sharpe": float,
                     "jq_maxdd": float,
                     "jq_composite_contribution": str,
-                    "root_cause": str,
+                    "root_cause": str,   # P0: 失败分型依据; 为空时 economic 失败只可 soft
+                    "experiment": dict,  # P1: 逐因子 provenance, 优先于批级
                 },
                 ...
             ]
@@ -5395,7 +5410,8 @@ class RalphLoop:
                     _hyp_s and _hyp_s[:30] in str(traj.paradigm or "")
                 ):
                     # 更新 backtest 步骤为 JQ 真实结果
-                    jq_score = 0.8 if jq_ret > 50 and jq_sharpe > 0.4 else (
+                    # 2026-11-12: 0.8 分只给双轨 PASS (IC 轨 FAIL 不得记满分)
+                    jq_score = 0.8 if jq_dual_track_passed(f) else (
                         0.3 if jq_ret > -20 else 0.05  # JQ 失败 → 极低分
                     )
                     # P-001: 优先使用真实 per-factor IC/ICIR (日志提取), 缺失时才退化到收益代理
@@ -5417,7 +5433,7 @@ class RalphLoop:
                     # 标记 JQ 已验证 (四档严格判定, 与 form_from_jq 阈值一致)
                     self.traj_logger.finalize(
                         traj_id,
-                        outcome=self._jq_outcome(jq_ret, jq_sharpe),
+                        outcome=self._jq_outcome(jq_ret, jq_sharpe, f),
                         jq_return=jq_ret,
                         jq_sharpe=jq_sharpe,
                         # 2026-09-18 (P-20260918-021): 富字段落到轨迹一级字段,
@@ -5455,7 +5471,8 @@ class RalphLoop:
                         f["formula"],
                         score=0.5,
                     )
-                jq_score = 0.8 if (jq_ret > 50 and jq_sharpe > 0.4) else (
+                # 2026-11-12: 0.8 分只给双轨 PASS (IC 轨 FAIL 不得记满分)
+                jq_score = 0.8 if jq_dual_track_passed(f) else (
                     0.3 if jq_ret > -20 else 0.05
                 )
                 _ic = f.get("jq_ic")
@@ -5470,7 +5487,7 @@ class RalphLoop:
                 )
                 self.traj_logger.finalize(
                     traj.trajectory_id,
-                    outcome=self._jq_outcome(jq_ret, jq_sharpe),
+                    outcome=self._jq_outcome(jq_ret, jq_sharpe, f),
                     jq_return=jq_ret,
                     jq_sharpe=jq_sharpe,
                     # 2026-09-18 (P-20260918-021): 同上 — 新建轨迹分支同步补富字段+打标
@@ -5509,7 +5526,8 @@ class RalphLoop:
             formula = f.get("formula", "")
             jq_ret = f.get("jq_return", 0)
             jq_sharpe = f.get("jq_sharpe", 0)
-            jq_passed = jq_ret > 50 and jq_sharpe > 0.4
+            # 2026-11-12: 须双轨 PASS, IC 轨 FAIL 不得蒸馏为 pass motif
+            jq_passed = jq_dual_track_passed(f)
             # MARGINAL (2026-08-15): 收益正但未达 PASS 阈值 → 中性, 不记 jq_fail
             jq_marginal = ((not (jq_ret < -20 or jq_sharpe < -0.5))
                            and (not jq_passed) and jq_ret >= 0)
@@ -5541,7 +5559,8 @@ class RalphLoop:
             jq_ret = f.get("jq_return", 0)
             jq_sharpe = f.get("jq_sharpe", 0)
             paradigm = f.get("paradigm", "auto_breed")
-            if jq_ret > 50 and jq_sharpe > 0.4 and formula and factor_name:
+            # 2026-11-12 (用户批准): 自动入库须双轨 pass — IC 轨 FAIL 一律禁止入库
+            if jq_dual_track_passed(f) and formula and factor_name:
                 try:
                     from seed_injector import _add_champion_factor as _acf
                     _acf(
@@ -5558,6 +5577,22 @@ class RalphLoop:
                     pass  # 入库失败不阻塞主流程
         if auto_入库 > 0:
             print(f"    共入库 {auto_入库} 个 JQ 验证因子")
+
+        # 2026-11-12 (用户批准固化): 双轨门控可观测读数 — 统计「legacy PnL-only 会入库、
+        # 但被 IC 轨门控拦下」的因子数; mode=off 时该读数恒为 0 (回退路径)。
+        jq_gate = {"mode": jq_dual_track_mode(), "legacy_pnl_pass": 0, "blocked_by_ic_track": 0}
+        try:
+            for f in factors:
+                if _legacy_jq_pnl_passed(f):
+                    jq_gate["legacy_pnl_pass"] += 1
+                    if not jq_dual_track_passed(f):
+                        jq_gate["blocked_by_ic_track"] += 1
+            if jq_gate["blocked_by_ic_track"]:
+                print(f"    [JQ双轨门控] 拦截 PnL 达标但 IC 轨未过: "
+                      f"{jq_gate['blocked_by_ic_track']}/{jq_gate['legacy_pnl_pass']} "
+                      f"(mode={jq_gate['mode']})")
+        except Exception as e:
+            print(f"    [JQ双轨门控] ⚠️ 读数失败 (不阻塞): {e}")
 
         # ── Step 2.7: v0.7 P4 lane 校准集滚动更新 (P-20260903-004) ──
         # 此前该步骤只在 trigger_d_plus 里, 一次性反馈脚本直接调 jq_feedback 会
@@ -5601,6 +5636,7 @@ class RalphLoop:
             _rg_mode = guard_mode()
             reward_guard_report["mode"] = _rg_mode
             if _rg_mode != "off":
+                _batch_returns = [f.get("jq_return") for f in factors]
                 for _f in factors:
                     _pgn = str(_f.get("paradigm", "") or "")
                     if not _pgn:
@@ -5613,7 +5649,8 @@ class RalphLoop:
                     _res = self._mab_record_result(
                         _pgn, _f.get("jq_return"), _f.get("jq_sharpe"),
                         evidence={"eval_status": _s5, "source": "jq",
-                                  "ref": str(_f.get("factor_name", "") or "")})
+                                  "ref": str(_f.get("factor_name", "") or "")},
+                        batch_returns=_batch_returns)
                     reward_guard_report["consumed"] += 1
                     _st = _res.get("status")
                     if _st == "applied":
@@ -5759,6 +5796,7 @@ class RalphLoop:
             "mab_streak_updates": mab_streak_updates,  # v0.6
             "mab_interp_updates": mab_interp_updates,  # L1 (2026-08-14)
             "jq_queue_synced": jq_queue_synced,  # (2026-08-19)
+            "jq_dual_track_gate": jq_gate,  # 2026-11-12 门控固化读数
             "reward_guard": reward_guard_report,  # M1 (2026-09-26)
         }
 
@@ -5772,10 +5810,22 @@ class RalphLoop:
         return summary
 
     @staticmethod
-    def _jq_outcome(jq_ret: float, jq_sharpe: float) -> str:
-        """JQ 结果四档判定 (与 form_from_jq 阈值一致, 防止仅收益>0 就被误标 JQ_PASSED)"""
+    def _jq_outcome(jq_ret: float, jq_sharpe: float, factor: Optional[Dict] = None) -> str:
+        """JQ 结果四档判定 (与 form_from_jq 阈值一致, 防止仅收益>0 就被误标 JQ_PASSED)。
+
+        2026-11-12 (用户批准): 传入 factor 时 PASS 须双轨成立 — 组合轨达标但 IC 轨未过
+        记为 JQ_MARGINAL, 不再误标 JQ_PASSED。
+        """
         if jq_ret < -20 or jq_sharpe < -0.5:
             return "JQ_FAILED"
+        if factor is not None:
+            if jq_dual_track_passed(factor):
+                return "JQ_PASSED"
+            if jq_ret > 50 and jq_sharpe > 0.4:
+                return "JQ_MARGINAL"  # 组合轨达标 / IC 轨未过
+            if jq_ret < 0:
+                return "JQ_WEAK_NEGATIVE"
+            return "JQ_MARGINAL"
         if jq_ret > 50 and jq_sharpe > 0.4:
             return "JQ_PASSED"
         if jq_ret < 0:

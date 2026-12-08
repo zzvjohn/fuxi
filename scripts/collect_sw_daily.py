@@ -44,6 +44,21 @@ def norm_date(v):
     return s if len(s) == 8 and s.isdigit() else None
 
 
+def cal_days(cal):
+    """Extract YYYYMMDD trading days from a Tushare trade_cal frame, defensively.
+
+    Upstream occasionally returns None/empty or a frame without the ``cal_date``
+    column (transient API / row-limit responses, e.g. 2026-11-08 KeyError:
+    'cal_date'); all of those mean "no calendar days known", not a crash.
+    """
+    if cal is None:
+        return []
+    cols = getattr(cal, 'columns', None)
+    if cols is None or 'cal_date' not in cols:
+        return []
+    return sorted(cal['cal_date'].astype(str).unique())
+
+
 def update_sw_daily(pro, dry_run=False, max_days=None, verbose=True):
     """入口: 增量更新 sw_daily.csv; 返回摘要 dict。"""
     log = print if verbose else (lambda *a, **k: None)
@@ -73,7 +88,7 @@ def update_sw_daily(pro, dry_run=False, max_days=None, verbose=True):
     except Exception as e:  # noqa: BLE001
         log(f'[sw_daily] ❌ 交易日历获取失败: {str(e)[:90]}')
         return {'name': 'sw_daily', 'status': 'cal_error', 'added': 0, 'last': last}
-    miss = sorted(cal['cal_date'].astype(str).unique()) if cal is not None and len(cal) else []
+    miss = cal_days(cal)
     if not miss:
         log(f'[sw_daily] ⚪ 无缺口交易日 ({start} ~ {today})')
         return {'name': 'sw_daily', 'status': 'no_data', 'added': 0, 'last': last}

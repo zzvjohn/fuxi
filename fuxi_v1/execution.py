@@ -138,3 +138,154 @@ def reconcile_rows(expected, observed, fields, tolerance=1e-8):
                 differences.append({"key": a["key"], "field": name, "expected": x, "observed": y})
     return {"n_pairs": len(expected), "accepted": not differences, "differences": differences,
             "fields": fields, "tolerance": tolerance}
+
+
+# ---- jq_parity split (P-20261109-001) -------------------------------------
+# ``signal``/``target_weights`` are the translation layer: they must reproduce
+# exactly on the platform, otherwise the uploaded strategy is a different object
+# from the researched one.  ``orders``/``holdings``/``cash``/``receivables``/``nav``
+# are the execution layer: the local simulator and the real JQ matching engine
+# legitimately diverge (integer lots, board rules, halts, market-order bans), so
+# they are measured as account-fidelity and only trip a gross-divergence blocker,
+# never a bit-equality gate.
+STRICT_PARITY_FIELDS = ("signal", "target_weights")
+ACCOUNT_FIDELITY_FIELDS = ("orders", "holdings", "cash", "receivables", "nav")
+# Uncalibrated tripwires; they only fire on obvious gross divergence so that
+# ordinary execution drift (integer lots, slippage) does not deadlock parity.
+ACCOUNT_NAV_CORR_BLOCK = -0.5
+ACCOUNT_RETURN_SIGN_FLIP_MIN = 0.05
+
+
+def _strict_equal(x, y, tolerance, *, nullable=False):
+    if x is None or y is None:
+        return nullable and x is None and y is None
+    if type(x) in (int, float) and type(y) in (int, float):
+        return math.isfinite(x) and math.isfinite(y) and abs(x - y) <= tolerance
+    if type(x) is not type(y):
+        return False
+    if isinstance(x, dict):
+        return x.keys() == y.keys() and all(_strict_equal(x[k], y[k], tolerance, nullable=nullable) for k in x)
+    if isinstance(x, list):
+        return len(x) == len(y) and all(_strict_equal(a, b, tolerance, nullable=nullable) for a, b in zip(x, y))
+    return x == y
+
+
+def _financial(v):
+    if v is None or isinstance(v, bool):
+        return None
+    try:
+        number = Decimal(str(v))
+        return number if number.is_finite() else None
+    except InvalidOperation:
+        return None
+
+
+def _series_fidelity(exp, obs):
+    paired = [(a, b) for a, b in zip(exp, obs) if a is not None and b is not None]
+    out = {"n_expected": sum(1 for v in exp if v is not None),
+           "n_observed": sum(1 for v in obs if v is not None),
+           "n_paired": len(paired)}
+    if not paired:
+        out["note"] = "no paired observations"
+        return out
+    out["max_abs_diff"] = str(max(abs(a - b) for a, b in paired))
+    first_e, first_o = exp[0], obs[0]
+    last_e, last_o = exp[-1], obs[-1]
+    if (first_e is not None and first_o is not None and last_e is not None and last_o is not None
+            and first_e != 0 and first_o != 0):
+        er = (last_e - first_e) / first_e
+        orr = (last_o - first_o) / first_o
+        out["expected_total_return"] = str(er)
+        out["observed_total_return"] = str(orr)
+        out["total_return_sign_match"] = bool((er >= 0) == (orr >= 0))
+    pf = [float(a) for a, b in paired]
+    po = [float(b) for a, b in paired]
+    if len(pf) >= 2:
+        mean_f = sum(pf) / len(pf)
+        mean_o = sum(po) / len(po)
+        cov = sum((a - mean_f) * (b - mean_o) for a, b in zip(pf, po))
+        var_f = sum((a - mean_f) ** 2 for a in pf)
+        var_o = sum((b - mean_o) ** 2 for b in po)
+        if var_f > 0 and var_o > 0:
+            out["nav_corr"] = cov / math.sqrt(var_f * var_o)
+    return out
+
+
+def _count_fidelity(expected, observed, field):
+    def tally(rows):
+        n = items = 0
+        for r in rows:
+            v = r.get(field)
+            if v is None:
+                continue
+            n += 1
+            if isinstance(v, list):
+                items += len(v)
+            elif isinstance(v, dict):
+                items += len(v)
+        return n, items
+    en, ei = tally(expected)
+    on, oi = tally(observed)
+    return {"n_nonnull_expected": en, "n_nonnull_observed": on,
+            "n_items_expected": ei, "n_items_observed": oi}
+
+
+def account_fidelity(expected, observed, account_fields):
+    report = {"fields": account_fields, "blocker": False, "blockers": []}
+    if "nav" in account_fields:
+        nav = _series_fidelity([_financial(r.get("nav")) for r in expected],
+                               [_financial(r.get("nav")) for r in observed])
+        report["nav"] = nav
+        if nav.get("nav_corr") is not None and nav["nav_corr"] < ACCOUNT_NAV_CORR_BLOCK:
+            report["blocker"] = True
+            report["blockers"].append("nav_corr_below_block")
+        if nav.get("total_return_sign_match") is False:
+            er = nav.get("expected_total_return")
+            orr = nav.get("observed_total_return")
+            try:
+                if (er is not None and orr is not None and
+                        abs(float(er)) > ACCOUNT_RETURN_SIGN_FLIP_MIN and
+                        abs(float(orr)) > ACCOUNT_RETURN_SIGN_FLIP_MIN):
+                    report["blocker"] = True
+                    report["blockers"].append("total_return_sign_flip")
+            except ValueError:
+                pass
+    if "cash" in account_fields:
+        report["cash"] = _series_fidelity([_financial(r.get("cash")) for r in expected],
+                                          [_financial(r.get("cash")) for r in observed])
+    if "orders" in account_fields:
+        report["orders"] = _count_fidelity(expected, observed, "orders")
+    if "holdings" in account_fields:
+        report["holdings"] = _count_fidelity(expected, observed, "holdings")
+    return report
+
+
+def reconcile_jq_parity(expected, observed, fields, tolerance=1e-8):
+    require(expected and observed and len(expected) == len(observed), "nonempty same-length parity rows required")
+    require(fields and len(set(fields)) == len(fields) and type(tolerance) in (int, float) and math.isfinite(tolerance) and tolerance >= 0, "parity field set and tolerance invalid")
+    require(len({r["key"] for r in expected}) == len(expected), "duplicate parity key")
+    require(len({r["key"] for r in observed}) == len(observed), "duplicate observed parity key")
+
+    strict = [f for f in fields if f in STRICT_PARITY_FIELDS]
+    account = [f for f in fields if f in ACCOUNT_FIDELITY_FIELDS]
+    unknown = [f for f in fields if f not in STRICT_PARITY_FIELDS and f not in ACCOUNT_FIDELITY_FIELDS]
+
+    strict_differences = []
+    for a, b in zip(expected, observed):
+        require(a["key"] == b["key"], "parity keys/order mismatch")
+        for name in strict + unknown:
+            require(name in a and name in b, "parity field missing")
+            x, y = a[name], b[name]
+            if not _strict_equal(x, y, tolerance, nullable=(name == "signal")):
+                strict_differences.append({"key": a["key"], "field": name, "expected": x, "observed": y})
+
+    fidelity = account_fidelity(expected, observed, account)
+
+    return {"n_pairs": len(expected),
+            "accepted": (not strict_differences) and (not fidelity["blocker"]),
+            "strict_fields": strict + unknown,
+            "account_fields": account,
+            "strict_differences": strict_differences,
+            "account_fidelity": fidelity,
+            "fields": fields,
+            "tolerance": tolerance}

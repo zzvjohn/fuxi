@@ -179,7 +179,35 @@ class PortfolioExecutionTests(unittest.TestCase):
         self.assertEqual(len(weights),3)
         self.assertAlmostEqual(sum(weights.values()),1.)
         moved=target_weights({"a":2,"b":1},spec,{"c":1.})
-        self.assertLessEqual(sum(abs(moved.get(s,0)-{"c":1}.get(s,0)) for s in moved),.20000001)
+        # P-20261030-002: budget 口径是换手轮次（one-way），L1 distance = 2×one-way。
+        self.assertLessEqual(sum(abs(moved.get(s,0)-{"c":1}.get(s,0)) for s in moved)/2,.20000001)
+
+    def test_one_round_budget_fully_replaces_old_basket(self):
+        """P-20261030-002 (D2): turnover_budget=1.0 必须等于「允许单轮全换」。
+
+        旧口径把 budget 除以双边距离（满换手=2.0）再 min 到 1，使 scale 恒为 0.5，
+        每期只兑现一半目标、旧仓永不清零 —— 实测 top_n=6 漂到 10~29 只。此用例锁死
+        「一轮换完」的语义：全换标的时持仓数必须恒等于 top_n，旧标的一个不留。
+        """
+        spec=strategy_spec("x",top_n=6,max_weight=1/6,turnover_budget=1.)
+        prior={"S%02d"%i:1/6 for i in range(6)}
+        values={"T%02d"%i:1.0-i*.01 for i in range(6)}
+        weights=target_weights(values,spec,prior)
+        held={s:w for s,w in weights.items() if w>0}
+        self.assertEqual(set(held),set(values),"stale prior holdings survived a full replacement")
+        self.assertEqual(len(held),6)
+        self.assertAlmostEqual(sum(held.values()),1.)
+
+    def test_half_round_budget_moves_half_way(self):
+        spec=strategy_spec("x",top_n=6,max_weight=1/6,turnover_budget=.5)
+        prior={"S%02d"%i:1/6 for i in range(6)}
+        values={"T%02d"%i:1.0-i*.01 for i in range(6)}
+        weights=target_weights(values,spec,prior)
+        # balance 从旧篮到新篮各留一半：旧仓合计 0.5，新仓合计 0.5
+        old=sum(w for s,w in weights.items() if s.startswith("S"))
+        new=sum(w for s,w in weights.items() if s.startswith("T"))
+        self.assertAlmostEqual(old,.5,places=9)
+        self.assertAlmostEqual(new,.5,places=9)
 
     def test_next_session_execution_and_no_current_volume_sizing(self):
         ir=self.ir()
@@ -241,6 +269,79 @@ class PortfolioExecutionTests(unittest.TestCase):
             count+=1
         self.assertGreater(count,0)
         self.assertFalse(meta["backtest_orders_allowed"])
+
+    def test_JQ_ranks_not_flattened_by_rounding(self):
+        ir=self.ir()
+        codes=sorted({s for row in ir["decisions"] for s in row["scores"]})
+        # P-20261030-001 (D1): 指数衰减因子的截面量级在 1e-10，旧实现 round(value,6)
+        # 会把整个截面压成 0.0 → 全池并列 → 目标权重摊到全池（实测 62/64 只），
+        # 选股与 IC 双双失真。修复后 rank 必须无并列且只选 top_n。
+        tiny={c:1e-10*(i+1) for i,c in enumerate(codes)}
+        scores={row["signal_session"]:tiny for row in ir["decisions"]}
+        script,meta=compile_jq_strategy(ir,self.payload["market"],factor_scores=scores)
+        namespace={}
+        exec(compile(script,"jq_strategy.py","exec"),namespace)
+        count=0
+        for row in ir["decisions"]:
+            ranks=namespace["FROZEN"]["factor_ranks"][row["signal_session"]]
+            self.assertEqual(len(set(ranks)),len(codes))
+            weights=namespace["planned_targets"](row["signal_session"])
+            self.assertEqual(len(weights),ir["strategy"]["top_n"])
+            count+=1
+        self.assertGreater(count,0)
+
+    def test_JQ_impact_ledger_accrues_declared_bps_once(self):
+        """P-20261031-003: 聚宽侧 5bp 冲击成本必须显式计提，不能靠 set_slippage。
+
+        事实依据：日线 09:30 撮合的成交价恒等于开盘价（真实回传 950/950 笔、
+        隐含滑点 0.0000bp），一跳在本策略实际价位折合 15-53bp，10bp 的滑点小于
+        一跳即无法表示——价格格点表达不了 5bp。故成本只能在金额维度计提。
+        本用例锁死三件事：声明值来自 execution.slippage_bps、计提恰好一次、
+        未成交不得计费；并断言平台滑点已置 0、py2.7 不认的 dict 解包已消失。
+        """
+        ir=self.ir()
+        script,meta=compile_jq_strategy(ir,self.payload["market"],factor_scores=self.scores)
+        namespace={}
+        exec(compile(script,"jq_strategy.py","exec"),namespace)
+        bps=namespace["IMPACT_BPS"]
+        self.assertEqual(bps,float(self.payload["market"]["execution"]["slippage_bps"]))
+
+        class Filled(object):
+            filled, price = 10000, 4.0
+
+        class Rejected(object):
+            filled, price = 0, 4.0
+
+        fee=namespace["_accrue_impact"](Filled(),4.0)
+        self.assertAlmostEqual(fee,10000*4.0*bps/1e4)
+        self.assertAlmostEqual(namespace["IMPACT_RESERVE"],fee)
+        # 未成交/被拒委托没有成本，不能按意图计费
+        self.assertEqual(namespace["_accrue_impact"](Rejected(),4.0),0.0)
+        self.assertAlmostEqual(namespace["IMPACT_RESERVE"],fee)
+        # 累计口径是唯一账本：再提一笔必须线性叠加
+        namespace["_accrue_impact"](Filled(),4.0)
+        self.assertAlmostEqual(namespace["IMPACT_RESERVE"],2*fee)
+        # 平台滑点必须已停用，避免与台账双重计费；旧写法不得残留
+        text=script.decode("utf-8")   # compile_jq_strategy 返回 bytes
+        self.assertIn("set_slippage(FixedSlippage(0))",text)
+        self.assertNotIn("set_slippage(PriceRelatedSlippage",text)
+        # 导出行必须同时给毛净值与补成本净值，且不含 py2.7 不支持的 dict 解包
+        self.assertIn('"nav_net"',text)
+        self.assertNotIn("{**DAY_EXPORT",text)
+
+    def test_JQ_order_lot_normalization(self):
+        # P-20261030-001 (D3): 非整手委托会被聚宽静默拒单（"开仓/平仓数量不能小于100"），
+        # 必须在报单前归一化；仅整笔清仓放行零股。
+        script,meta=compile_jq_strategy(self.ir(),self.payload["market"],factor_scores=self.scores)
+        namespace={}
+        exec(compile(script,"jq_strategy.py","exec"),namespace)
+        normalize=namespace["_normalize_lot"]
+        self.assertEqual(normalize(350,0,100,100),300)
+        self.assertEqual(normalize(50,0,100,100),0)
+        self.assertEqual(normalize(-80,14280,100,100),0)
+        self.assertEqual(normalize(-280,14280,100,100),-200)
+        self.assertEqual(normalize(-14280,14280,100,100),-14280)
+        self.assertEqual(normalize(0,0,100,100),0)
 
     def test_parity_requires_nonzero_same_keys_and_each_account_field(self):
         with self.assertRaises(ContractError): reconcile_rows([],[],["nav"])

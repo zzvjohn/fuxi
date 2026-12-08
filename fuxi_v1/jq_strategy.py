@@ -10,7 +10,50 @@ from .contracts import canonical, digest, require
 
 
 RUNTIME = '''
+# 科创板市价单的保护限价对象。聚宽回测环境一般已注入全局名，这里再做一次显式
+# 导入兜底：本地 py3 只 compile 不执行，jqdata 不存在导致的 ImportError 被吞掉。
+try:
+    from jqdata import MarketOrderStyle
+except Exception:
+    pass
+
 DAY_EXPORT = {}
+
+# ===== P-20261031-003 主动冲击成本：金额维度计提 =====
+# 聚宽日线 09:30 撮合的成交价恒等于当日开盘价。2026-10-31 实测 ff6fec7f 真实回传
+# 950/950 笔成交价 == 快照 open，隐含滑点 0.0000bp（逐笔反算，负值 0 笔，
+# ≥5bp 也是 0 笔）。原因是价格格点太粗：一跳(0.01 元)在本策略实际持仓价位上折合
+# <3 元 53bp / 3-6 元 25bp / 6-12 元 15bp，10bp 的 set_slippage 在任何一档都小于
+# 一跳，被 0.01 格点抹成 0。**价格维度能表达的最小成本是 15bp，不是 5bp**——
+# 所以这里不存在「调大滑点参数」这种修法，只能是金额维度计提：
+# 每笔成交按「成交额 × slippage_bps」计入 IMPACT_RESERVE，该储备永久不参与再投资
+# （等价于把成本付给市场），并作为下一期尺仓本金的扣减项。平台滑点同时置 0，
+# 保证成本只有一个来源、可逐笔对账。
+IMPACT_BPS = float(FROZEN["execution"]["slippage_bps"])
+IMPACT_RESERVE = 0.0
+IMPACT_TODAY = 0.0
+TRADED_TODAY = 0.0
+
+def _accrue_impact(receipt, reference):
+    """按成交额计提单边主动冲击成本，返回本笔金额。
+
+    优先用回执的 filled/price（真实成交额）；拿不到就退回委托参考价估算。
+    只对已成交部分计提——被拒/未成交的委托没有成本，不能按意图计费。
+    """
+    global IMPACT_RESERVE, IMPACT_TODAY, TRADED_TODAY
+    qty = getattr(receipt, "filled", None)
+    price = getattr(receipt, "price", None)
+    if qty is None or not (float(qty) > 0):
+        return 0.0
+    px = float(price) if price else float(reference)
+    if not (px > 0):
+        return 0.0
+    notional = float(qty) * px
+    fee = notional * IMPACT_BPS / 10000.0
+    IMPACT_RESERVE += fee
+    IMPACT_TODAY += fee
+    TRADED_TODAY += notional
+    return fee
 
 def _signal_scores(signal_session):
     # 选股信号：纯因子截面已内嵌为 dense rank 数组（FROZEN["factor_ranks"]，按
@@ -36,6 +79,38 @@ def _set_execution_cost(day):
                             open_commission=float(cost["buy_commission"]), close_commission=float(cost["sell_commission"]),
                             min_commission=float(cost["minimum_commission"])), type="stock")
 
+def _declared_window(context):
+    params = getattr(context, "run_params", None)
+    start = str(getattr(params, "start_date", "") or "")
+    end = str(getattr(params, "end_date", "") or "")
+    return start[:10], end[:10]
+
+def announce_window(context):
+    """P-20261030-012：回测区间与冻结决策窗口不重叠时，`rebalance` 会因
+    `rows` 为空逐日 return，日志只剩 holdings:{} / orders:[] / nav 恒为初始
+    资金——与「因子没有收益」在表面上完全一致，极易误判。此处把 IR 窗口显式
+    打进日志，越界直接 ERROR，杜绝这种沉默失败。
+    """
+    span = [r["execution_session"] for r in FROZEN["ir"]["decisions"]]
+    first, last = span[0], span[-1]
+    log.info("Fuxi frozen IR window = " + first + " .. " + last
+             + " (" + str(len(span)) + " rebalance sessions, "
+             + str(len(FROZEN["instruments"])) + " instruments)")
+    start, end = _declared_window(context)
+    if not start or not end:
+        return
+    if end < first or start > last:
+        log.error("Fuxi WINDOW MISMATCH: backtest " + start + ".." + end
+                  + " does not intersect frozen IR window " + first + ".." + last
+                  + "; every rebalance will be skipped and the account stays flat. "
+                  + "Re-run with the backtest range inside the IR window.")
+    elif start < first:
+        log.info("Fuxi WINDOW PARTIAL: backtest starts " + start
+                 + " before the IR window; no orders until " + first + ".")
+    elif end > last:
+        log.info("Fuxi WINDOW PARTIAL: backtest ends " + end
+                 + " after the IR window; no orders after " + last + ".")
+
 def initialize(context):
     require(context.run_params.type in ("simple_backtest", "full_backtest"),
             "this frozen historical plan only supports backtests")
@@ -43,16 +118,88 @@ def initialize(context):
     set_option("use_real_price", True)
     cost = FROZEN["execution"]
     _set_execution_cost(str(context.current_dt.date()))
-    set_slippage(PriceRelatedSlippage(2*float(cost["slippage_bps"])/10000))
+    # P-20261031-003: 平台滑点置 0。实测 PriceRelatedSlippage(2 倍 5bp) 在日线开盘撮合下
+    # 完全无效（950/950 笔成交价 == open，0.0000bp），留着只会让「声明成本」与「实收
+    # 成本」继续脱钩；成本一律由 IMPACT_RESERVE 显式计提，单一来源、可对账。
+    set_slippage(FixedSlippage(0))
     run_daily(rebalance, time="open")
     _ic_init(context)
     log.info("Fuxi frozen IR; orders enabled=" + str(FROZEN["backtest_orders_allowed"]))
+    announce_window(context)
+
+def _normalize_lot(delta, current, buy_lot, sell_lot):
+    """P-20261030-001 (D3): 把委托量归一化到聚宽可接受的整手。
+
+    `target` 本身是 buy_lot 整数倍，但 `current` 经送转/配股后可能带零股，差值
+    因此不是整手，聚宽会以「开仓/平仓数量不能小于100」直接拒单（不报错、静默
+    少成交）。买入向下取整到 buy_lot；卖出向下取整到 sell_lot；仅当要卖光全部
+    持仓时保留零股（聚宽允许整笔清仓卖出零股，不允许部分卖出零股）。
+    """
+    if not delta:
+        return 0
+    if delta > 0:
+        return int(delta//max(int(buy_lot), 1))*max(int(buy_lot), 1)
+    if abs(delta) >= int(current):
+        return delta
+    return -int((-delta)//max(int(sell_lot), 1))*max(int(sell_lot), 1)
+
+
+def _signal_summary(scores):
+    """导出瘦身：signal 原本是 5169 项全量 {code: rank}，单行到 153KB 量级，正好撞上
+    聚宽单行日志上限（实测截断在 151,784-151,899 字符，末尾补 ...），把字母序排在
+    signal 之后的
+    target_weights 整段切掉——2026-10-30 ff6fec7f 的 93/93 条决策日导出全部中招，
+    表面上像是「权重全算成 null」。对账只需要可复现的指纹，不需要逐票快照。
+    """
+    import hashlib
+    codes = sorted(scores)
+    payload = "|".join([c + ":" + ("-" if scores[c] is None else str(scores[c])) for c in codes])
+    return {"n": len(codes), "rank_sha": hashlib.sha256(payload.encode("utf-8")).hexdigest()[:16]}
+
+
+def _slim_weights(weights):
+    """target_weights 只保留非零项（等权 top_n，实际 6-8 只），浮点截到 1e-6。"""
+    if weights is None:
+        return None
+    return dict((k, round(float(v), 6)) for k, v in sorted(weights.items()) if abs(float(v)) > 1e-9)
+
+
+def _protective_style(code, delta, reference, data):
+    """科创板(688)市价单必须带保护限价，否则聚宽直接拒单：
+    error=科创板市价单需要指定保护限价，取值必须大于 0 且小于 1 万元。
+
+    2026-10-30 ff6fec7f 实测 930 笔委托里 47 笔被拒、688 委托 100% 失败
+    （688119 21 次 / 688055 17 次），组合因此缺腿（目标 7 只实际只成交 6 只）。
+    这是下单参数问题，不是信号问题。
+
+    保护价取当日涨跌停价：买入用 high_limit、卖出用 low_limit，是规则允许范围内
+    最宽的保护，语义等价于「不限滑点」的市价单——只解除平台参数校验，不改变撮合
+    结果。涨跌停取不到时按参考价上下 2% 兜底。非 688 返回 (None, 0.0) 走默认市价单。
+    """
+    if not code.startswith("688"):
+        return None, 0.0
+    limit = 0.0
+    try:
+        item = data[FROZEN["instrument_mapping"][code]]
+        limit = float(item.high_limit if delta > 0 else item.low_limit)
+    except Exception:
+        limit = 0.0
+    if not (limit > 0):
+        limit = float(reference) * (1.02 if delta > 0 else 0.98)
+    try:
+        return MarketOrderStyle(limit), limit
+    except NameError:
+        log.warn("Fuxi STAR protective-limit style unavailable; 688 orders will be rejected")
+        return None, 0.0
+
 
 def rebalance(context):
-    global DAY_EXPORT
+    global DAY_EXPORT, IMPACT_TODAY, TRADED_TODAY
     require(digest(FROZEN) == FROZEN_HASH, "frozen plan changed")
     day = str(context.current_dt.date())
     _set_execution_cost(day)
+    IMPACT_TODAY = 0.0
+    TRADED_TODAY = 0.0
     DAY_EXPORT = {"key":day,"signal":None,"target_weights":None,"orders":[]}
     rows = [r for r in FROZEN["ir"]["decisions"] if r["execution_session"] == day]
     if not rows:
@@ -78,9 +225,21 @@ def rebalance(context):
         references[code], volumes[code] = close, vol
     nav = float(context.portfolio.available_cash) + sum(float(p.total_amount)*references[c] for c,p in positions.items() if c in references)
     require(nav > 0, "nonpositive sizing NAV")
-    prior = {c: float(p.total_amount)*references[c]/nav for c,p in positions.items() if c in references}
-    weights = planned_targets(row["signal_session"], prior)
-    DAY_EXPORT.update(signal=_signal_scores(row["signal_session"]),target_weights=weights)
+    # P-20261031-003: 尺仓本金 = 毛净值 - 已计提冲击成本。聚宽账户里的这笔钱仍是现金，
+    # 但语义上已经付给市场了，必须从可投资本金里永久剔除，否则净值被系统性高估 5bp/边
+    # 的冲击成本（全窗口 950 笔 = 6.8 万元 = 期末净值 3.96%）。
+    investable = nav - IMPACT_RESERVE
+    require(investable > 0, "nonpositive investable NAV after impact reserve")
+    prior = {c: float(p.total_amount)*references[c]/investable for c,p in positions.items() if c in references}
+    scores = _signal_scores(row["signal_session"])
+    weights = target_weights(scores, FROZEN["ir"]["strategy"], prior)
+    slim = _slim_weights(weights)
+    DAY_EXPORT.update(signal=_signal_summary(scores),target_weights=slim)
+    # 独立通道：即使主导出行将来又被别的字段撑爆，目标权重仍有一条小行可对账。
+    log.info("FUXI_TARGETS " + json.dumps({"session":day,"signal_session":row["signal_session"],
+        "target_weights":slim,"ir_hash":FROZEN["ir"]["ir_hash"],
+        "nav_gross":round(nav,2),"investable":round(investable,2),
+        "impact_reserve":round(IMPACT_RESERVE,2)}, sort_keys=True))
     if weights is None:
         return
     cost, intents = FROZEN["execution"], []
@@ -89,7 +248,7 @@ def rebalance(context):
             continue
         current = positions[code].total_amount if code in positions else 0
         rule = rule_for(code) if cost.get("rule_source") == "board" else None
-        target = desired_shares(nav*weights.get(code,0),references[code],rule) if rule else int(nav*weights.get(code,0)/references[code]/cost["buy_lot"])*cost["buy_lot"]
+        target = desired_shares(investable*weights.get(code,0),references[code],rule) if rule else int(investable*weights.get(code,0)/references[code]/cost["buy_lot"])*cost["buy_lot"]
         delta = target-current
         cap = int(volumes[code]*float(cost["participation"])/cost["buy_lot"])*cost["buy_lot"]
         delta = max(-cap, min(cap, delta))
@@ -100,25 +259,76 @@ def rebalance(context):
                 settled=int(positions[code].closeable_amount) if code in positions else 0
                 delta=-board_sell_quantity(current-target,int(current),settled,raw_cap,rule,order_type='market')
         if delta:
-            intents.append((code, delta))
+            # P-20261030-001 (D3): 主板路径 target 已按 buy_lot 取整，但 current 经送转/
+            # 配股后可能是零股（如 11900→14280），delta 因此不是整手，聚宽直接拒单
+            # （"开仓/平仓数量不能小于100"，12c72aa2 日志 403/449 条）。此处把 delta
+            # 归一化到整手；仅"整笔清仓"放行零股（聚宽允许全部卖出，不允许部分卖零股）。
+            # 板块规则路径由 buy_quantity/board_sell_quantity 自带手数合约，不再覆盖。
+            if rule is None:
+                delta = _normalize_lot(delta, current, int(cost["buy_lot"]),
+                                       int(cost.get("sell_lot", cost["buy_lot"])))
+            if delta:
+                intents.append((code, delta))
+    try:
+        data = get_current_data()
+    except Exception:
+        data = {}
     for code, delta in sorted(intents, key=lambda x:(x[1]>0,x[0])):
+        style, protect = _protective_style(code, delta, references[code], data)
         log.info(json.dumps({"kind":"order_intent","session":day,"instrument":code,"shares":delta,
+                             "protective_limit":round(protect,4) if protect else None,
                              "ir_hash":FROZEN["ir"]["ir_hash"]}, sort_keys=True))
         if FROZEN["backtest_orders_allowed"]:
-            receipt = order(FROZEN["instrument_mapping"][code], delta)
+            jq_code = FROZEN["instrument_mapping"][code]
+            receipt = order(jq_code, delta) if style is None else order(jq_code, delta, style)
             log.info("order_receipt="+str(receipt))
+            fee = _accrue_impact(receipt, references[code])
             DAY_EXPORT["orders"].append({"instrument":code,"requested_shares":delta,
+              "protective_limit":round(protect,4) if protect else None,
               "order_id":str(getattr(receipt,"order_id","unavailable")),
-              "filled":getattr(receipt,"filled",None),"price":getattr(receipt,"price",None)})
+              "filled":getattr(receipt,"filled",None),"price":getattr(receipt,"price",None),
+              "impact_fee":round(fee,4)})
+
+def _emit(row):
+    """单行日志有硬上限（实测截断在 151,784-151,899 字符），超出部分被静默切掉，
+    且切掉的恰好是
+    字母序靠后的字段——target_weights 排在 signal 之后，于是「权重全空」与「策略
+    没算」在日志上无法区分（2026-10-30 实际误判了整整一轮）。这里加一道总量
+    保险：超过 60,000 字符就把 signal 明细降级成占位符，宁可丢明细不丢权重。
+    """
+    body = json.dumps(row, sort_keys=True)
+    if len(body) > 60000:
+        over = len(body)
+        trimmed = dict(row)
+        trimmed["signal"] = {"n": -1, "rank_sha": "omitted_by_size_guard"}
+        trimmed["export_chars"] = over
+        body = json.dumps(trimmed, sort_keys=True)
+        log.warn("FUXI_EXPORT_SIZE_GUARD: session " + str(row.get("session")) + " export was "
+                 + str(over) + " chars; signal detail dropped so target_weights survives")
+    log.info("FUXI_ACCOUNT_EXPORT " + body)
+
 
 def after_trading_end(context):
+    """P-20261031-003: 同时输出毛净值与补成本后净值。
+
+    `nav` 是聚宽账户口径（未收冲击成本，平台报告也只看这个），`nav_net` 才是与研究侧
+    同口径的可比数——研究引擎每笔按 open*(1±5bp) 成交，聚宽按 open 成交，差额就是
+    IMPACT_RESERVE。两个数都发，禁止只留一个让别人猜。
+    """
     inverse = {v:k for k,v in FROZEN["instrument_mapping"].items()}
-    row = {**DAY_EXPORT,"key":str(context.current_dt.date()),"session":str(context.current_dt.date()), "cash":float(context.portfolio.available_cash),
-           "nav":float(context.portfolio.total_value),
-           "holdings":{inverse[c]:int(p.total_amount) for c,p in context.portfolio.positions.items()},
-           "receivables":None,"receivable_evidence_status":"requires_independent_event_reconciliation",
-           "ir_hash":FROZEN["ir"]["ir_hash"]}
-    log.info("FUXI_ACCOUNT_EXPORT "+json.dumps(row, sort_keys=True))
+    row = dict(DAY_EXPORT)
+    row.update({"key":str(context.current_dt.date()),"session":str(context.current_dt.date()),
+                "cash":float(context.portfolio.available_cash),
+                "nav":float(context.portfolio.total_value),
+                "nav_net":float(context.portfolio.total_value)-IMPACT_RESERVE,
+                "impact_reserve":round(IMPACT_RESERVE,2),
+                "impact_today":round(IMPACT_TODAY,2),
+                "traded_notional_today":round(TRADED_TODAY,2),
+                "impact_bps_per_side":IMPACT_BPS,
+                "holdings":{inverse[str(c)]:int(p.total_amount) for c,p in context.portfolio.positions.items()},
+                "receivables":None,"receivable_evidence_status":"requires_independent_event_reconciliation",
+                "ir_hash":FROZEN["ir"]["ir_hash"]})
+    _emit(row)
     _ic_on_day(context)
 
 
@@ -306,19 +516,9 @@ def _py27_compat(source):
         '    positions = {inverse[c]:p for c,p in context.portfolio.positions.items()}',
         'require(set(str(c) for c in context.portfolio.positions) <= set(inverse), "unregistered position mapping")\n'
         '    positions = {inverse[str(c)]:p for c,p in context.portfolio.positions.items()}')
-    # dict unpacking ``{**DAY_EXPORT, ...}`` -> copy + update (Python 2.7 safe)
-    source = source.replace(
-        'row = {**DAY_EXPORT,"key":str(context.current_dt.date()),"session":str(context.current_dt.date()), "cash":float(context.portfolio.available_cash),\n'
-        '           "nav":float(context.portfolio.total_value),\n'
-        '           "holdings":{inverse[c]:int(p.total_amount) for c,p in context.portfolio.positions.items()},\n'
-        '           "receivables":None,"receivable_evidence_status":"requires_independent_event_reconciliation",\n'
-        '           "ir_hash":FROZEN["ir"]["ir_hash"]}',
-        'row = dict(DAY_EXPORT)\n'
-        '    row.update({"key":str(context.current_dt.date()),"session":str(context.current_dt.date()), "cash":float(context.portfolio.available_cash),\n'
-        '           "nav":float(context.portfolio.total_value),\n'
-        '           "holdings":{inverse[str(c)]:int(p.total_amount) for c,p in context.portfolio.positions.items()},\n'
-        '           "receivables":None,"receivable_evidence_status":"requires_independent_event_reconciliation",\n'
-        '           "ir_hash":FROZEN["ir"]["ir_hash"]})')
+    # P-20261031-003: `after_trading_end` 的导出行已改成 dict()+update() 直接构造，
+    # 不再依赖这里对 `{**DAY_EXPORT, ...}` 的整段字符串替换——那种替换一旦 RUNTIME
+    # 改一个字就静默失效，py2.7 上会直接编译失败，属于最不该留的隐形耦合。
     return source
 
 
@@ -342,7 +542,11 @@ def _factor_ranks(ir, factor_scores, instruments):
         section = factor_scores[day]
         if not isinstance(section, dict):
             section = dict(section)  # ScoreRow -> {code: value}
-        non_null = [(c, round(float(section.get(c)), 6)) for c in instruments
+        # P-20261030-001 (D1): 曾用 round(value, 6) 做并列判定，对 1e-10 量级的指数
+        # 衰减因子会把整个截面压成 0.0 → 全池并列 → 目标权重按 tied 规则摊成整池
+        # （12c72aa2 实测 62-64 只，IC 截面从 239 掉到 12 且符号翻转）。并列判定必须
+        # 用未取整的原值：frozen 里存的是整数 rank，不存在浮点序列化回环风险。
+        non_null = [(c, float(section.get(c))) for c in instruments
                     if section.get(c) is not None]
         non_null.sort(key=lambda x: (x[1], x[0]))  # value asc, code asc (tiebreak irrelevant)
         ranks = [-1] * len(instruments)

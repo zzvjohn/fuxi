@@ -56,10 +56,17 @@ def target_weights(values, spec, prior=None, industries=None, frozen_prior=()):
             target={s:w*budget/free for s,w in target.items()}
         target.update({s:prior[s] for s in frozen_prior})
     # True turnover uses actual pre-trade marked portfolio, supplied by the executor.
+    # P-20261030-002 (D2): turnover_budget 的口径是「换手轮次」，不是双边权重距离。
+    #   1 轮 = 把组合整个换一遍（one-way turnover = 100% NAV）。
+    # 旧实现拿 budget 直接除以双边 L1 distance（满换手 distance=2.0），而 validate 又把
+    # budget 锁在 <=1，故 scale 恒等于 0.5——每期只兑现一半目标、旧仓永不清零，top_n 声明
+    # 与实现不一致（top_n=6 实测漂到 10~29 只）。改为距离折半后，budget=1.0 表示不限制
+    # 单轮换手（scale=1，持仓数=top_n）；0.5 表示单轮最多换掉半个组合。
     if prior is not None:
         names = set(target) | set(prior)
         distance = sum(abs(target.get(s, 0)-prior.get(s, 0)) for s in names)
-        scale = min(1., spec["turnover_budget"]/distance) if distance else 1.
+        one_way = distance/2.
+        scale = min(1., spec["turnover_budget"]/one_way) if one_way else 1.
         target = {s: prior.get(s, 0)+scale*(target.get(s, 0)-prior.get(s, 0)) for s in names}
     return target
 

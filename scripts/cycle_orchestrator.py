@@ -35,10 +35,15 @@ FALSIFIED_MOTIFS = WORKSPACE / "data" / "fuxi_unified" / "falsified_motifs.json"
 
 # 1125 截面快照在内存展开后单份近 1.1GB，主进程 + worker 各载一份即超 2GiB 治理默认；
 # manual 身份可显式抬升 worker 内存上限（design-sanctioned，见 scripts/ab_ga_ops.py 同款先例）。
-# 八轴须全显式且与 DEFAULT_LIMITS 键集一致；仅 max_memory_mb 2048→8192，其余轴保持默认。
+# 八轴须全显式且与 DEFAULT_LIMITS 键集一致；仅 max_memory_mb 2048→12288，其余轴保持默认。
+# 2026-10-30 用户授权 2048→≥8192（全市场列式快照 1×1 实测峰值 7609 MiB，8192 仅余 583 MiB）；
+# 取 12288 与 codex_automations/fuxi_runtime_policy.json 的 budgets.max_memory_mb 对齐，
+# 避免"治理上限 12288 但运行时仍卡 8192"的错配。串行（FUXI_CYCLE_PARALLEL=0）是配套前提。
+# 2026-11-08 用户授权：worker 窗口 800→850、overrun 容忍 2%→5%（round-2 830.0s 中断后），
+# 80x850+420=68420 仍低于 max_total_seconds=70000。
 DAILY_LIMITS = {
-    "max_rounds": 40, "max_candidates": 80, "max_worker_seconds": 600,
-    "max_total_seconds": 50000, "max_memory_mb": 8192,
+    "max_rounds": 40, "max_candidates": 80, "max_worker_seconds": 850,
+    "max_total_seconds": 70000, "max_memory_mb": 12288,
     "max_external_requests": 30, "max_llm_calls": 12, "max_output_tokens": 24000,
 }
 
@@ -46,10 +51,10 @@ DAILY_LIMITS = {
 def parallel_environment(base=None):
     """M1/M2 speedup for the daily cycle (user-authorized 2026-10-19).
 
-    The 300s→420s→600s worker window plus a 2% overrun tolerance removes the
-    measurement-jitter halt; M1/M2 turn the serial 4-candidate round into a
-    spawn-all/collect-in-proposal-order round (bit-exact A/B per ARCHITECTURE §7).
-    Set FUXI_CYCLE_PARALLEL=0 to fall back to the serial path.
+    The 300s→420s→600s→800s→850s worker window plus a 5% overrun tolerance
+    removes the measurement-jitter halt; M1/M2 turn the serial 4-candidate round
+    into a spawn-all/collect-in-proposal-order round (bit-exact A/B per
+    ARCHITECTURE §7). Set FUXI_CYCLE_PARALLEL=0 to fall back to the serial path.
     """
     env = dict(os.environ if base is None else base)
     if env.get("FUXI_CYCLE_PARALLEL", "1") != "0":
@@ -57,6 +62,27 @@ def parallel_environment(base=None):
         env.setdefault("FUXI_V1_PERSISTENT_POOL", "1")
         env.setdefault("FUXI_V1_POOL_SIZE", "4")
         env.setdefault("FUXI_V1_POOL_MAX_REQUESTS", "40")
+    # 2026-11-08: children must speak UTF-8 like the orchestrator (-X utf8);
+    # otherwise GBK child output crashes the parent reader thread / stage0.
+    env.setdefault("PYTHONUTF8", "1")
+    env.setdefault("PYTHONIOENCODING", "utf-8")
+    return env
+
+
+def child_environment(base=None):
+    """Environment for python children, forcing UTF-8 on both sides.
+
+    2026-11-08: the documented daily command runs the orchestrator with
+    ``-X utf8`` while children inherit the Windows cp936 console/pipe
+    encoding. The parent then decoded GBK child bytes as UTF-8 (reader-thread
+    UnicodeDecodeError in ``_fuxi_cycle_run.log``) and, once the calendar
+    KeyError was fixed, stage0 crashed on ``UnicodeEncodeError: 'gbk' codec
+    can't encode character '\\U0001f4c5'``. Forcing PYTHONUTF8/PYTHONIOENCODING
+    keeps child stdout valid UTF-8, matching the parent's decode.
+    """
+    env = dict(os.environ if base is None else base)
+    env["PYTHONUTF8"] = "1"
+    env["PYTHONIOENCODING"] = "utf-8"
     return env
 
 
@@ -269,14 +295,36 @@ def mark_tested(consumed, date_str):
 
 
 # ---------------------------------------------------------------- Phase 2
+def _subprocess_tail(stdout, stderr, limit=1200):
+    """Diagnostic tail for a failed stage: keep both streams, stderr last.
+
+    2026-11-08: the old tail used ``stdout or stderr`` and truncated to 400
+    chars, which hid the real stage0 traceback (KeyError: 'cal_date') behind
+    routine progress lines. Keep both streams so a crash reason is visible.
+    """
+    parts = []
+    if stdout:
+        parts.append("STDOUT tail: " + str(stdout)[-limit:])
+    if stderr:
+        parts.append("STDERR tail: " + str(stderr)[-limit:])
+    return "\n".join(parts)[-2400:] if parts else ""
+
+
 def data_refresh(refresh):
     if not refresh:
         return {"status": "skipped", "reason": "refresh disabled"}
     cmd = [PYTHON, "-u", str(WORKSPACE / "scripts" / "stage0_daily_update_v3.py")]
-    result = subprocess.run(cmd, cwd=str(WORKSPACE), capture_output=True, text=True, timeout=600)
+    try:
+        result = subprocess.run(cmd, cwd=str(WORKSPACE), capture_output=True, text=True,
+                                encoding="utf-8", errors="replace", timeout=600,
+                                env=child_environment())
+    except subprocess.TimeoutExpired as exc:
+        return {"status": "failed", "exit_code": None, "reason": "timeout after 600s",
+                "tail": _subprocess_tail(getattr(exc, "stdout", None),
+                                         getattr(exc, "stderr", None))}
     ok = result.returncode == 0
     return {"status": "completed" if ok else "failed", "exit_code": result.returncode,
-            "tail": (result.stdout or result.stderr or "")[-400:]}
+            "tail": _subprocess_tail(result.stdout, result.stderr)}
 
 
 # ---------------------------------------------------------------- Phase 3
@@ -412,8 +460,17 @@ def run_research(snapshot, hypotheses, memory_sources, *, rounds=20, candidates=
     # 原硬编码 3600s 无法覆盖 20×4=80 候选在 1125 截面上的串行运行（实测约 70min）。
     _limits_for_timeout = dict(limits) if limits else dict(DAILY_LIMITS)
     _timeout = int(_limits_for_timeout.get("max_total_seconds", 14400)) + 300
-    result = subprocess.run(cmd, cwd=str(WORKSPACE), capture_output=True, text=True, timeout=_timeout,
-                            env=parallel_environment())
+    try:
+        result = subprocess.run(cmd, cwd=str(WORKSPACE), capture_output=True, text=True,
+                                encoding="utf-8", errors="replace", timeout=_timeout,
+                                env=parallel_environment())
+    except subprocess.TimeoutExpired as exc:
+        # 2026-11-08: a research child that exceeds max_total_seconds+300 used to
+        # crash the whole orchestrator; report it as a refused run with the tail.
+        return {"state": "refused", "type": "TimeoutExpired",
+                "reason": "research child timeout after %ss" % _timeout,
+                "tail": _subprocess_tail(getattr(exc, "stdout", None),
+                                         getattr(exc, "stderr", None))}
     # 成功时 unified_runner 打印 stdout JSON；拒绝/失败时打印 stderr JSON（exit_code=2）
     answer = {}
     for stream in (result.stdout, result.stderr):

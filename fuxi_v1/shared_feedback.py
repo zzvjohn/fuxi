@@ -164,10 +164,18 @@ def import_feedback(report_path, output, workspace):
 
 
 def _active(row):
+    """Live source check.  Missing source files = source revoked (P-20261107-001):
+    the evidence was cleaned up, so the fact no longer supplies memory — skip
+    silently instead of raising.  Existing files that drifted still alarm."""
     source = row['source_binding']
     for prefix in ('report', 'config', 'input', 'policy'):
-        require(file_hash(source[prefix + '_path']) == source[prefix + '_sha256'], 'shared feedback source file drift')
+        path = Path(source[prefix + '_path'])
+        if not path.is_file():
+            return False
+        require(file_hash(path) == source[prefix + '_sha256'], 'shared feedback source file drift')
     token = row['source_token']
+    if not Path(token['source_path']).is_file():
+        return False
     with read_source(token['source_path']) as db:
         original = db.execute('SELECT payload,hash FROM facts WHERE id=?', (token['source_event'],)).fetchone()
         if original is None or original['hash'] != token['source_hash']:

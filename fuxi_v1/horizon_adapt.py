@@ -16,8 +16,7 @@ converge), so absolute return systematically over-picks h=20.
 import json
 
 from .contracts import digest
-from .data import Labels
-from .datasets import materialize_labels
+from .datasets import labels_at_horizon
 from .policy import calibration_request, register_calibration
 from .research_evaluation import evaluate_candidate
 from .acceptance import AcceptanceService
@@ -65,7 +64,7 @@ def scan_preferred_horizon(store, campaign_id, candidate, scores, baseline_score
         # fallback (the caller keeps the already-admitted h=5 result).
         return {"preferred_horizon": None, "final": None, "forced_h5_revert": True}
     for h in SCAN_HORIZONS:
-        labels = Labels(materialize_labels(snapshot, market, horizon=h), snapshot)
+        labels = labels_at_horizon(snapshot, market, h)
         cal_index = adaptive_cal_index(snapshot, h)
         research_index = cal_index + h + 2
         kwargs = ({"minimum_detectable_ic": minimum_detectable_ic}

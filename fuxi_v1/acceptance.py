@@ -78,9 +78,16 @@ class AcceptanceService:
                 "independent JQ evidence required")
         cohort = "cohort_"+digest([research_receipt, protocol_receipt, parity_receipt])
         self.store.protect(cohort, protocol["scope"], protocol["frozen_at"])
+        # P-20261126-001 (仅记录): 反转类×5日调仓候选的前瞻验收建议附双通道 A/B 证据
+        # （判据见研究 prereg-v3.0：各窗真实Δ vs 同窗机械 null 上确界）。提示不改变
+        # pending 状态机；A/B 样本外结果成立后再考虑升级为硬性要求。
+        forward_notes = ["exec_channel_ab_advisory_record_only: reversal-class x 5d candidates "
+                         "should attach dual-channel (same-day / T+1) A/B evidence to E5 "
+                         "forward acceptance; see research prereg-v3.0."]
         return self.store.receipt("forward_pending", {"cohort_id": cohort, "research_receipt": research_receipt,
                 "protocol_receipt": protocol_receipt, "parity_receipt": parity_receipt,
-                "candidate_id": research["candidate_id"], "frozen_at": protocol["frozen_at"], "ir_hash": research["ir_hash"]})
+                "candidate_id": research["candidate_id"], "frozen_at": protocol["frozen_at"],
+                "ir_hash": research["ir_hash"], "forward_notes": forward_notes})
 
     def forward(self, pending_receipt, observation_id, observation_clock):
         pending = self.store.consume_receipt(pending_receipt, "forward_pending")

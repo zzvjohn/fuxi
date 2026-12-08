@@ -39,7 +39,7 @@ class HistoryHandoffTests(unittest.TestCase):
         from fuxi_v1.jq_strategy import RUNTIME
         calls=[]
         namespace={'FROZEN':{'execution':{'sell_tax':'.0005','buy_commission':'.0003',
-                    'sell_commission':'.0003','minimum_commission':'5',
+                    'sell_commission':'.0003','minimum_commission':'5','slippage_bps':'5',
                     'sell_tax_schedule':[['0001-01-01','.001'],['2023-08-28','.0005']]}},
                    'OrderCost':lambda **kw:kw,'set_order_cost':lambda cost,**kw:calls.append(cost)}
         exec(RUNTIME,namespace)

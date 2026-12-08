@@ -4,7 +4,7 @@ from datetime import datetime, timezone
 import hashlib
 from pathlib import Path
 from .contracts import digest, require, finite, timestamp
-from .data import Snapshot
+from .data import Snapshot, Labels
 
 
 def file_hash(path):
@@ -48,6 +48,20 @@ def materialize_labels(snapshot, market, horizon=5):
                 label_spec={"definition": "next-session raw open to horizon-session raw close; corporate-action spans excluded; price proxy, no transaction costs",
                             "horizon_sessions": horizon, "execution_contract_hash": digest(market["execution"]),
                             "kind": "prediction_proxy", "price_basis": "declared_in_definition"}, rows=rows)
+
+
+def labels_at_horizon(snapshot, market, horizon):
+    """Labels for a horizon-adaptation scan: columnar in → columnar out, legacy otherwise.
+
+    ``materialize_labels`` produces ``fuxi.labels.1`` (row) payloads; a columnar
+    snapshot must re-materialise into ``fuxi.columnar_labels.1`` so the columnar
+    evaluation path (``values_at``) applies. Legacy snapshots keep the original
+    row-adapter behaviour bit-for-bit.
+    """
+    from .columnar import ColumnarMarket, materialize_labels_columnar
+    if isinstance(market, ColumnarMarket):
+        return materialize_labels_columnar(snapshot, market, horizon)
+    return Labels(materialize_labels(snapshot, market, horizon), snapshot)
 
 
 def validate_label_calendar(labels, sessions):
@@ -99,7 +113,7 @@ def _liquidity_stratified_codes(root, prices, first, max_instruments):
       L0 板块  : ts_code 首位 in {0,3,6}（沪深主板+中小板+创业板+科创板，排除北交所 8/4/920）
       L1 上市  : list_date <= window_start - 365 日历天（≈ 研究侧 MIN_LISTED_DAYS=250 交易日）
       L2 退市  : delist_dates.name 不含 ST/退 且 list_status 不含「退」（当前名近似，非 PIT 历史）
-      L3 流动性: 全期日均成交额(amount) >= 全市场 30% 分位（静态阈值，同 build_static_universe）
+      L3 流动性: 全期日均成交额(amount) >= 全市场 5% 分位（静态阈值，同 build_static_universe；2026-11-08 起由 30% 改为 5%）
     抽样     : 按 (hash(ts_code), ts_code) 排序取前 max_instruments（确定性、无幸存者偏差）
 
     口径声明：L2/L3 用全期信息（当前名 + 全期成交额），是研究侧 build_static_universe 的
@@ -108,7 +122,7 @@ def _liquidity_stratified_codes(root, prices, first, max_instruments):
     import csv
     from datetime import date
     min_listed_calendar_days = 365
-    amt_quantile = 0.30
+    amt_quantile = 0.05
     life = {}
     with open(root / "delist_dates.csv", encoding="utf-8-sig") as f:
         for row in csv.DictReader(f):

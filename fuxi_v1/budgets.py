@@ -16,6 +16,14 @@ jq_eligible fixed_template candidate through E0-E4 plus JQ bundle generation in
 ~690-785s, which sits beyond the 600s window; 800s gives ~115-125s of headroom
 (2% tolerance admits up to 816s). FIXED_OVERHEAD_SECONDS stays 420.
 
+2026-11-08 (user-authorized): raised to 850s and the overrun tolerance to 5%
+after the round-2 halt at 830.0s against the 816s tolerance, which left the
+2026-11-08 fuxi v2.4 cycle run unified_3f49a78cc3a2f6cd254bb978 refused with
+only 12/80 candidates attempted. The same fixed arm hit the E0-E4 + JQ bundle
+cost (~830s) again, so 850s gives ~20s of headroom and 5% admits measurement
+jitter up to 892.5s per attempt. FIXED_OVERHEAD_SECONDS stays 420; 80x850+420
+= 68420 stays below the 70000s workflow cap.
+
 Two numbers must stay consistent wherever they are consumed:
   * ``worker_timeout_seconds()`` — the actual per-attempt wall clock;
   * ``budget_units(rounds, candidates)`` — the reservation the campaign freezes.
@@ -26,10 +34,10 @@ campaign still stops when cumulative spend exceeds ``budget_units``.
 """
 import os
 
-DEFAULT_WORKER_TIMEOUT_SECONDS = 800
+DEFAULT_WORKER_TIMEOUT_SECONDS = 850
 MIN_WORKER_TIMEOUT_SECONDS = 120
 FIXED_OVERHEAD_SECONDS = 420
-OVERRUN_TOLERANCE = 0.02
+OVERRUN_TOLERANCE = 0.05
 
 
 def worker_timeout_seconds(environ=None):
@@ -50,7 +58,7 @@ def budget_units(rounds, candidates, worker_timeout=None):
 def is_overrun(actual, reserved):
     """True only when the attempt genuinely exceeded its reservation.
 
-    A 2% (and never less than the float noise of the measurement) tolerance is
+    A 5% (and never less than the float noise of the measurement) tolerance is
     applied so that a 300.3s measurement against a 300s reservation no longer
     halts the whole campaign.
     """

@@ -34,9 +34,12 @@ Experience Memory — FactorMiner 经验记忆库 (v2: F/E/R 操作符 + 结构�
 """
 
 import json
+import os
+import re
+import hashlib
 import numpy as np
 from pathlib import Path
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Dict, List, Optional, Tuple, Any
 from dataclasses import dataclass, field
 from collections import defaultdict
@@ -50,6 +53,7 @@ try:  # 同目录导入；独立运行本文件时退化为相对导入
         fri_score_for_consumption as _fe_fri_score,
         fri_evidence_status as _fe_fri_status,
         gate_enabled as _fe_gate_enabled,
+        zero_failure_upper_bound as _fe_zero_failure_upper_bound,
     )
 except ImportError:  # pragma: no cover - package-style import
     from .feedback_evidence import (  # type: ignore
@@ -60,6 +64,7 @@ except ImportError:  # pragma: no cover - package-style import
         fri_score_for_consumption as _fe_fri_score,
         fri_evidence_status as _fe_fri_status,
         gate_enabled as _fe_gate_enabled,
+        zero_failure_upper_bound as _fe_zero_failure_upper_bound,
     )
 
 
@@ -74,6 +79,200 @@ VERIFICATION_RANK = {
     "s5_passed": 1,     # 通过 S1-S5 本地校验, 未 JQ
     "stage2_only": 0,   # 仅 Stage2 快筛
 }
+
+
+# ── P0/P1/P2 (2026-11-05): 负面记忆证据治理 ──────────────
+# 《Semantic Drift and Consumption Consistency of Negative Evidence》结论落地:
+#   P0  失败分型 (execution/data/config/economic) + 独立实验去重 + 统计门槛
+#   P1  provenance 块 (experiment: config_hash/data_snapshot/code_version)
+#   P2  复审闭环: 冷却到期自动降级 + has_pending_review + resolve_review 翻案
+# 开关纪律: 默认 enforce (2026-11-05 翻默认, A/B 见日志); 显式 =shadow 旧口径 / =off 完全关闭。
+DIRECTION_GATE_ENV = "FUXI_DIRECTION_EVIDENCE_GATE"  # enforce | shadow | off
+REVIEW_COOLDOWN_DAYS = 30        # hard 禁令复审冷却期(天) — 政策参数, 非估计量
+HARD_BAR = 0.25                  # 25% 失败率门槛 (与 feedback_evidence.BOUND_FOR_DEFAULT_BAR 一致)
+HARD_MIN_N = 11                  # min_samples_for_bound(0.25): 0 成功排除 >25% 需要 n≥11
+
+FAILURE_TYPES = ("execution", "data", "config", "cost", "economic", "unknown")
+
+# 2026-11-17（用户批准）：判定 execution 前先剥离「否定/零笔」执行句式。
+# 反例：D+ 根因文本「…委托失败 **0 笔**」曾命中 _EXECUTION_PAT 的「委托」，
+# 把纯组合/成本失败（如 2026-11-16 的 537cd333，-61.82%、0 笔委托失败）误分
+# 成 execution 并进修复队列（成本/经济证据反而被掩盖）。零笔失败不构成执行
+# 机械失败证据。
+_NEGATED_EXEC_PAT = re.compile(
+    r"(?:委托|下单|订单|成交|撮合)[^。；;\n]{0,8}?(?:失败|错误|异常|拒绝|报错)"
+    r"\s*(?:为|是|=|:|：)?\s*(?<![\d])(?:0|零|zero)\s*(?:笔|次|个|条)?"
+    r"|(?<![\d])(?:0|零|zero)\s*(?:笔|次|个|条)?\s*(?:委托|下单|订单|成交|撮合)[^。；;\n]{0,8}?"
+    r"(?:失败|错误|异常|拒绝|报错)"
+    r"|(?:无|没有|零|无任何)\s*(?:委托|下单|订单|成交)[^。；;\n]{0,6}?(?:失败|错误|异常|拒绝)"
+    r"|(?:委托|下单|订单|成交)[^。；;\n]{0,6}?(?:失败|错误|异常|拒绝)"
+    r"\s*(?:为|是|=|:|：)?\s*(?:无|没有|零)",
+    re.IGNORECASE)
+
+# 分型关键词 (root_cause 为空时回退 description/hypothesis 文本)
+_EXECUTION_PAT = re.compile(
+    r"下单|订单|委托|成交|限价|执行|order|execution|"
+    r"停牌|复牌|买不进|卖不出|撮合", re.IGNORECASE)
+# 成本/换手类分型 (2026-11-12 用户批准): 高换手 × 交易成本拖累 ≠ 因子经济失效,
+# 单独分型进修复队列, 避免被 execution / economic 误吞。
+_COST_PAT = re.compile(
+    r"换手|turnover|成本|cost|滑点|slippage|佣金|commission|印花|\b税\b|冲击|摩擦|capacity|拖累",
+    re.IGNORECASE)
+_DATA_PAT = re.compile(
+    r"数据|接口|api|缺失|missing|nan|回放|replay|快照|snapshot|字段|取数|"
+    r"复权|未来函数|前视", re.IGNORECASE)
+_CONFIG_PAT = re.compile(
+    r"参数|配置|窗口|window|config|阈值|lookback|频率|frequency|调仓|rebalance",
+    re.IGNORECASE)
+_ECONOMIC_PAT = re.compile(
+    r"\bic\b|icir|alpha|反转|动量|拥挤|crowding|风格|regime|收益|sharpe|回撤|"
+    r"因子|失效|decay", re.IGNORECASE)
+
+
+def direction_gate_mode() -> str:
+    """P0/P1/P2 负面记忆证据门模式: enforce (默认, 2026-11-05 翻) | shadow | off。"""
+    return os.environ.get(DIRECTION_GATE_ENV, "enforce").strip().lower()
+
+
+def classify_failure_type(root_cause: str = "", description: str = "",
+                          hypothesis: str = "") -> str:
+    """失败分型 (P0): execution 机械失败绝不铸禁 (Voyager 范式: 失败不入库)。
+
+    判定顺序: 成本 > 执行 > 数据 > 配置 > 经济; 全无信号 → unknown。
+    root_cause 是 D+ 输入里的根因字段; 为空时回退 description/hypothesis 文本。
+    2026-11-12 (用户批准): 新增 cost 分型 — 高换手 × 交易成本拖累属于口径/成本问题,
+    既不是 execution 机械失败, 也不是 economic 因子失效, 单独进修复队列。
+    2026-11-17 (用户批准): 先剥离「委托失败 0 笔 / 无委托失败 / 0 笔下单失败」等
+    否定/零笔句式, 再做关键词匹配 —— 零笔失败不构成 execution 证据。
+    """
+    text = " ".join(str(x) for x in (root_cause, description, hypothesis))
+    text = _NEGATED_EXEC_PAT.sub(" ", text)
+    if _COST_PAT.search(text):
+        return "cost"
+    if _EXECUTION_PAT.search(text):
+        return "execution"
+    if _DATA_PAT.search(text):
+        return "data"
+    if _CONFIG_PAT.search(text):
+        return "config"
+    if _ECONOMIC_PAT.search(text):
+        return "economic"
+    return "unknown"
+
+
+def _jq_num(f: Dict, *keys: str) -> Optional[float]:
+    """从 JQ 反馈 dict 取数值 (兼容 '+61.89' / '61.89%' / 79.7 / 0.797 等写法)。"""
+    for k in keys:
+        v = f.get(k)
+        if v is None:
+            continue
+        try:
+            s = str(v).strip().replace("+", "").replace("%", "")
+            x = float(s)
+        except (TypeError, ValueError):
+            continue
+        if x == x:  # 排除 nan
+            return x
+    return None
+
+
+JQ_DUAL_TRACK_GATE_ENV = "FUXI_JQ_DUAL_TRACK_GATE"
+
+
+def jq_dual_track_mode() -> str:
+    """JQ 双轨门控模式 (2026-11-12 用户批准固化为策略默认)。
+
+    env `FUXI_JQ_DUAL_TRACK_GATE` = enforce(默认) | shadow | off
+      - enforce: IC 轨 FAIL ⇒ 禁止自动入库(seed_injector)、禁止生成 success_template，
+                 自动入库/成功模板/轨迹 outcome 必须 IC 轨与组合轨双 PASS；
+      - shadow : 不改写入行为(仍按 legacy PnL-only)，只在拦截点打印反事实告警；
+      - off    : 完全回退 2026-11-12 之前的 PnL-only 行为(仅回滚用)。
+    翻默认可回滚: 设 off 即恢复旧行为, 无需改源码。
+
+    A/B 证据 (2026-11-12): factor_974d5f80 IC 0.0195/ICIR 0.2298(IC 轨 FAIL) 但
+    PnL +61.89%/Sharpe 0.45，被 PnL-only 判据写入 data/jq_validated_champions.json
+    与 success_templates；隔离记录见 data/jq_quarantine_20261112.json，
+    日报 reports/daily/2026-11-12_strategy_research.md §14.4/§14.6.7。
+    """
+    import os
+    raw = os.environ.get(JQ_DUAL_TRACK_GATE_ENV, "enforce").strip().lower()
+    if raw in ("off", "0", "false", "no", "legacy"):
+        return "off"
+    if raw == "shadow":
+        return "shadow"
+    # enforce(默认) / on / 1 / true / 未识别值 一律按 enforce (保守: 宁可拦住)
+    return "enforce"
+
+
+def _legacy_jq_pnl_passed(f: Dict) -> bool:
+    """2026-11-12 之前的 legacy 判据: 只看组合轨 PnL (total > 50% 且 Sharpe > 0.4)。"""
+    if not isinstance(f, dict):
+        return False
+    ret = _jq_num(f, "jq_return")
+    sharpe = _jq_num(f, "jq_sharpe")
+    return ret is not None and sharpe is not None and ret > 50.0 and sharpe > 0.4
+
+
+def jq_dual_track_passed(f: Dict) -> bool:
+    """JQ 双轨 PASS 判定 (2026-11-12 用户批准；门控由 FUXI_JQ_DUAL_TRACK_GATE 控制)。
+
+    铁律: IC 轨 FAIL ⇒ 禁止自动入库 seed_injector、禁止生成 success_template;
+    自动入库/成功模板必须 IC 轨与组合轨双 PASS。
+
+    判定:
+    1) 显式 verdict 优先 — factor 自带 jq_verdict (PASS/FAIL/MARGINAL/INVALID) 时以其为准;
+    2) 无 verdict 时回退双轨阈值: IC 轨 ICIR ≥ 0.3 且 +IC 比例 ≥ 55%,
+       组合轨 total > 50% 且 Sharpe > 0.4; 任一轨缺失视为不通过 (保守)。
+    3) mode=off 回退 legacy PnL-only; mode=shadow 返回 legacy 但打印反事实拦截告警。
+    """
+    if not isinstance(f, dict):
+        return False
+    mode = jq_dual_track_mode()
+    if mode == "off":
+        return _legacy_jq_pnl_passed(f)
+
+    verdict = str(f.get("jq_verdict") or f.get("verdict") or "").strip().upper()
+    if verdict:
+        dual = verdict == "PASS"
+    else:
+        icir = _jq_num(f, "jq_icir")
+        plus = _jq_num(f, "jq_plus_ic_pct", "jq_pos_ic_ratio", "jq_ic_pos_ratio")
+        ret = _jq_num(f, "jq_return")
+        sharpe = _jq_num(f, "jq_sharpe")
+        if icir is None or plus is None or ret is None or sharpe is None:
+            dual = False
+        else:
+            if plus <= 1.0:  # 0.797 → 79.7
+                plus *= 100.0
+            ic_ok = icir >= 0.3 and plus >= 55.0
+            pnl_ok = ret > 50.0 and sharpe > 0.4
+            dual = bool(ic_ok and pnl_ok)
+
+    if mode == "shadow":
+        if not dual and _legacy_jq_pnl_passed(f):
+            print("[FUXI_JQ_DUAL_TRACK_GATE=shadow] would block: %s (IC 轨未过但 PnL 达标)"
+                  % (f.get("factor_name") or f.get("name") or "?"))
+        return _legacy_jq_pnl_passed(f)
+    return dual
+
+
+def derive_experiment_hash(formula: str, jq_return: float, jq_sharpe: float,
+                           experiment_block: Optional[Dict] = None) -> str:
+    """独立实验指纹 (P0): 回放重复同 hash 不计数。
+
+    - 有 experiment 块 (P1): sha256(config_hash|data_snapshot|code_version|归一化公式)
+    - 无块 (老调用方): sha256(归一化公式|jq_return|jq_sharpe) — 内容派生退化:
+      同公式同结果=同一实验(回放合并), 结果变化(修复/换窗后)=新实验。这正是
+      论文 T2 层 "8 条 traj 回放重复" 的去重口径。
+    """
+    norm_formula = re.sub(r"\s+", "", str(formula or ""))
+    if experiment_block:
+        key = "|".join(str(experiment_block.get(k, ""))
+                       for k in ("config_hash", "data_snapshot", "code_version"))
+        payload = f"{key}|{norm_formula}"
+    else:
+        payload = f"{norm_formula}|{float(jq_return):.4f}|{float(jq_sharpe):.4f}"
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:16]
 
 
 # ── P2 (2026-09-05): Memory 条目 engine 溯源 + 跨引擎消费降权 ──
@@ -212,9 +411,14 @@ class ForbiddenDirection:
     failed_attempts: int = 0
     added_at: str = ""
     updated_at: str = ""
-    cooldown_until: str = ""
+    cooldown_until: str = ""    # P2: hard 禁令复审冷却截止 (iso), 到期自动降级复审
     jq_return: Optional[float] = None   # JQ回测收益%
     jq_sharpe: Optional[float] = None   # JQ回测Sharpe
+    # ── P0/P1 (2026-11-05) 负面记忆证据治理字段 ──
+    failure_type: str = "unknown"       # execution|data|config|economic|unknown (老记录=legacy)
+    experiment_hashes: List[str] = field(default_factory=list)  # 独立实验指纹, 回放重复不计数
+    root_cause: str = ""                # 铸禁根因 (P0: enforce 下根因为空的经济失败不可 hard)
+    has_pending_review: bool = False    # P2: 待复审标记
 
     def to_dict(self) -> dict:
         return {
@@ -231,6 +435,10 @@ class ForbiddenDirection:
             "cooldown_until": self.cooldown_until,
             "jq_return": self.jq_return,
             "jq_sharpe": self.jq_sharpe,
+            "failure_type": self.failure_type,
+            "experiment_hashes": self.experiment_hashes,
+            "root_cause": self.root_cause,
+            "has_pending_review": self.has_pending_review,
         }
 
     @classmethod
@@ -249,6 +457,10 @@ class ForbiddenDirection:
             cooldown_until=d.get("cooldown_until", ""),
             jq_return=d.get("jq_return"),
             jq_sharpe=d.get("jq_sharpe"),
+            failure_type=d.get("failure_type", "legacy"),
+            experiment_hashes=d.get("experiment_hashes", []),
+            root_cause=d.get("root_cause", ""),
+            has_pending_review=d.get("has_pending_review", False),
         )
 
 
@@ -270,7 +482,7 @@ class ExperienceMemory:
     """
     
     def __init__(self, memory_path: Path = MEMORY_PATH):
-        self.path = memory_path
+        self.path = Path(memory_path)
         self.data = self._load()
         # F/E/R 操作统计
         self._stats = {
@@ -1444,11 +1656,25 @@ class ExperienceMemory:
             "maxdd": jq_results.get("composite_maxdd", 0),
         }
 
+        # ── P1: provenance 块落库 (无出处不铸 hard 的依据链) ──
+        # experiment: {batch_id, snapshot_hash, code_version, config_hash, start, end}
+        # 逐因子 f["experiment"] 优先, 批级 jq_results["experiment"] 兜底。
+        _exp_block = jq_results.get("experiment") or {}
+        if _exp_block:
+            self.data.setdefault("jq_experiment_log", []).append({
+                "batch_id": batch_id,
+                "logged_at": datetime.now().isoformat(),
+                **_exp_block,
+            })
+
         result = {
             "jq_success_patterns": 0,
             "jq_forbidden_directions": 0,
             "trajectories_updated": 0,
             "composite_assessment": "",
+            "gate_mode": direction_gate_mode(),
+            "replay_duplicates": 0,
+            "repair_queue_count": 0,
         }
 
         # 复合策略整体评估
@@ -1491,47 +1717,113 @@ class ExperienceMemory:
                     # v3.1: 软负收益 — 未达硬禁止阈值但持续亏损
                     existing["outcome"] = "JQ_WEAK_NEGATIVE"
                     existing["tags"] = existing.get("tags", []) + ["jq_soft_negative"]
-                elif jq_ret > 50 and jq_sharpe > 0.4:
+                elif jq_dual_track_passed(f):
                     existing["outcome"] = "JQ_PASSED"
+                elif jq_ret > 50 and jq_sharpe > 0.4:
+                    # 2026-11-12: 组合轨达标但 IC 轨未过 (含显式 verdict != PASS) → 不记 PASSED
+                    existing["outcome"] = "JQ_MARGINAL"
 
-            # ── JQ 失败 → Hard ForbiddenDirection ──────────
+            # ── JQ 失败 → ForbiddenDirection (P0: 分型 + 去重 + 统计门槛) ──
             if jq_ret < -20 or jq_sharpe < -0.5:
+                _mode = direction_gate_mode()
+                _exp_block = f.get("experiment") or jq_results.get("experiment") or {}
+                _rc = str(f.get("root_cause", "") or "")
+                _ftype = classify_failure_type(_rc, f"{name} {jq_ret:.1f}%", f.get("hypothesis", ""))
+                _eh = derive_experiment_hash(f.get("formula", ""), jq_ret, jq_sharpe, _exp_block)
+
+                # P0: execution 机械失败绝不铸禁 (Voyager 范式: 失败不入库, 进 repair 队列)
+                if _mode == "enforce" and _ftype in ("execution", "cost"):
+                    result.setdefault("repair_queue", []).append({
+                        "factor_name": name,
+                        "formula": f.get("formula", "")[:200],
+                        "jq_return": jq_ret,
+                        "jq_sharpe": jq_sharpe,
+                        "root_cause": _rc,
+                        "failure_type": _ftype,
+                    })
+                    result["repair_queue_count"] = len(result["repair_queue"])
+                    continue
+
                 direction_id = f"jq_failure::{name}"
-                # 检查去重
                 directions = self.data.setdefault("forbidden_directions", [])
-                dup = False
+                dup_d = None
                 for d in directions:
                     if d.get("direction_id") == direction_id:
-                        d["failed_attempts"] = d.get("failed_attempts", 0) + 1
-                        d["severity"] = "hard"
-                        d["jq_return"] = jq_ret
-                        d["updated_at"] = datetime.now().isoformat()
-                        dup = True
+                        dup_d = d
                         break
 
-                if not dup:
+                if dup_d is not None:
+                    # 回放去重: 同 experiment_hash 不计数 (论文 T2 层 traj 重复事故)
+                    _hashes = dup_d.setdefault("experiment_hashes", [])
+                    if _eh and _eh in _hashes:
+                        dup_d["jq_return"] = jq_ret
+                        dup_d["jq_sharpe"] = jq_sharpe
+                        dup_d["updated_at"] = datetime.now().isoformat()
+                        result["replay_duplicates"] = result.get("replay_duplicates", 0) + 1
+                        continue
+                    if _eh:
+                        _hashes.append(_eh)
+                    n = dup_d.get("failed_attempts", 0) + 1
+                    dup_d["failed_attempts"] = n
+                    dup_d["jq_return"] = jq_ret
+                    dup_d["jq_sharpe"] = jq_sharpe
+                    dup_d["failure_type"] = _ftype
+                    if _rc:
+                        dup_d["root_cause"] = _rc
+                    dup_d["updated_at"] = datetime.now().isoformat()
+                    if _mode == "enforce":
+                        # 统计门槛: n≥11 且 CP 上界 ≤25% 才 hard; 否则 soft + 待复审
+                        _cp0 = _fe_zero_failure_upper_bound
+                        if n >= HARD_MIN_N and _cp0(n) <= HARD_BAR:
+                            dup_d["severity"] = "hard"
+                            dup_d["has_pending_review"] = False
+                        else:
+                            dup_d["severity"] = "soft"
+                            dup_d["has_pending_review"] = True
+                    else:
+                        dup_d["severity"] = "hard"  # shadow/off: 旧口径 (立即 hard)
+                else:
                     _hyp = f.get("hypothesis", "")
                     _hyp_s = _hyp.get("content", "") if isinstance(_hyp, dict) else str(_hyp)
+                    _now = datetime.now()
+                    _enforce = (_mode == "enforce")
+                    _new_sev = "soft" if _enforce else "hard"
                     direction = ForbiddenDirection(
                         direction_id=direction_id,
                         description=(
                             f"JQ实盘失败: {name} → {jq_ret:.1f}%/{jq_sharpe:.2f}/MDD{jq_mdd:.1f}%. "
-                            f"根因: {f.get('root_cause', '未知')}. "
+                            f"根因: {_rc or '未知'}. "
                             f"{_hyp_s[:80]}"
                         ),
                         correlated_factors=[],
                         correlation_threshold=0.0,
                         prototype_expression=f.get("formula", "")[:200],
                         reason="jq_backtest_failure",
-                        severity="hard",
+                        severity=_new_sev,
                         failed_attempts=1,
                         jq_return=jq_ret,
                         jq_sharpe=jq_sharpe,
-                        added_at=datetime.now().isoformat(),
-                        updated_at=datetime.now().isoformat(),
+                        added_at=_now.isoformat(),
+                        updated_at=_now.isoformat(),
+                        cooldown_until=(
+                            (_now + timedelta(days=REVIEW_COOLDOWN_DAYS)).isoformat()
+                            if _enforce else ""
+                        ),
+                        failure_type=_ftype,
+                        experiment_hashes=[_eh] if _eh else [],
+                        root_cause=_rc,
+                        has_pending_review=_enforce,
                     )
                     directions.append(direction.to_dict())
                     result["jq_forbidden_directions"] += 1
+                    if _mode == "shadow":
+                        # 反事实对照: 若 enforce 会怎样 (翻默认前 A/B 用)
+                        _cf = result.setdefault("gate_counterfactual", {
+                            "execution_would_repair": 0, "hard_would_downgrade": 0})
+                        if _ftype == "execution":
+                            _cf["execution_would_repair"] += 1
+                        else:
+                            _cf["hard_would_downgrade"] += 1
 
             # ── v3.1: 软负收益 → WarningDirection (jq_ret < 0, 未达 hard 禁止阈值) ──
             elif jq_ret < 0 and (jq_ret >= -20 and jq_sharpe >= -0.5):
@@ -1572,8 +1864,8 @@ class ExperienceMemory:
                     result.setdefault("jq_warning_directions", 0)
                     result["jq_warning_directions"] += 1
 
-            # ── JQ 成功 → JQ-confirmed SuccessPattern ──────
-            elif jq_ret > 50 and jq_sharpe > 0.4:
+            # ── JQ 成功 → JQ-confirmed SuccessPattern (2026-11-12: 须双轨 PASS) ──────
+            elif jq_dual_track_passed(f):
                 paradigm = f.get("paradigm", "通用")
                 operators = f.get("operators_used", [])
                 pattern_key = f"jq_confirmed::{paradigm}"
@@ -1678,8 +1970,14 @@ class ExperienceMemory:
         for d in directions:
             if corr_factor and corr_factor in d.get("correlated_factors", []):
                 d["failed_attempts"] = d.get("failed_attempts", 0) + 1
-                if d["failed_attempts"] >= 3:
-                    d["severity"] = "hard"  # 连续失败升级为硬禁止
+                # P0: enforce 下升级口径对齐统计门槛 (n≥11 + CP 上界 ≤25%)
+                if direction_gate_mode() == "enforce":
+                    _cp0 = _fe_zero_failure_upper_bound
+                    n = d["failed_attempts"]
+                    if n >= HARD_MIN_N and _cp0(n) <= HARD_BAR:
+                        d["severity"] = "hard"
+                elif d["failed_attempts"] >= 3:
+                    d["severity"] = "hard"  # 连续失败升级为硬禁止 (旧口径)
                 return
 
         direction = ForbiddenDirection(
@@ -1792,7 +2090,10 @@ class ExperienceMemory:
 
         自动操作:
         - SuccessPattern 去重: 合并描述相似的模板 (operator overlap > 67%)
-        - ForbiddenDirection 升级: failed_attempts ≥ 3 → severity = "hard"
+        - ForbiddenDirection 升级: failed_attempts ≥ 3 → "hard"
+          (P0: enforce 口径改为 n≥11 且 CP 上界 ≤25%; 待复审记录不自动升级)
+        - P2 复审: hard 禁令 cooldown_until 到期 → 降 soft + has_pending_review
+          (enforce 生效; shadow 只报告; 存量无冷却期记录不动)
         - 低效用淘汰: occurrence_count ≤ 1 且 30天未更新 → 归档
         - 范式洞察更新
 
@@ -1802,9 +2103,10 @@ class ExperienceMemory:
             "merged_patterns": int,
             "upgraded_forbidden": int,
             "archived_stale": int,
+            "reviewed_forbidden": int,   # P2: 冷却到期降级复审数
         }
         """
-        result = {"merged_patterns": 0, "upgraded_forbidden": 0, "archived_stale": 0, "v1_migrated": 0, "dedup_attempts": 0}
+        result = {"merged_patterns": 0, "upgraded_forbidden": 0, "archived_stale": 0, "v1_migrated": 0, "dedup_attempts": 0, "reviewed_forbidden": 0}
 
         # 0. v1→v2 迁移: 如果新格式为空但旧 patterns 有数据，自动迁移
         if not self.data.get("success_templates") and self.data.get("patterns", {}).get("successful_patterns"):
@@ -1866,11 +2168,47 @@ class ExperienceMemory:
             self.data["success_templates"] = new_templates
             result["merged_patterns"] = len(merged_indices)
 
-        # 2. ForbiddenDirection 升级
+        # 2. ForbiddenDirection 升级 (P0: enforce 下口径对齐 n≥11 + CP 上界 ≤25%)
+        _mode = direction_gate_mode()
         for d in self.data.get("forbidden_directions", []):
-            if d.get("failed_attempts", 0) >= 3 and d.get("severity") != "hard":
+            if d.get("severity") == "hard":
+                continue
+            if d.get("has_pending_review"):
+                continue  # 待复审记录不自动升级
+            if _mode == "enforce":
+                _cp0 = _fe_zero_failure_upper_bound
+                _n = d.get("failed_attempts", 0)
+                if _n >= HARD_MIN_N and _cp0(_n) <= HARD_BAR:
+                    d["severity"] = "hard"
+                    result["upgraded_forbidden"] += 1
+            elif d.get("failed_attempts", 0) >= 3:
                 d["severity"] = "hard"
                 result["upgraded_forbidden"] += 1
+
+        # 2.5. P2: hard 禁令冷却到期 → 自动降级复审 (cooldown_until 只写不读 → 激活)
+        reviewed_forbidden = 0
+        now = datetime.now()
+        for d in self.data.get("forbidden_directions", []):
+            if d.get("severity") != "hard":
+                continue
+            cu = d.get("cooldown_until", "")
+            if not cu:
+                continue  # 老记录无冷却期: 不动存量 (论文口径: legacy 按现状消费)
+            try:
+                if datetime.fromisoformat(cu) >= now:
+                    continue
+            except Exception:
+                continue
+            if _mode == "enforce":
+                d["severity"] = "soft"
+                d["has_pending_review"] = True
+                d["updated_at"] = now.isoformat()
+                reviewed_forbidden += 1
+            # shadow/off: 只报告不降级
+        result["reviewed_forbidden"] = reviewed_forbidden
+        if _mode == "shadow" and reviewed_forbidden:
+            result["gate_counterfactual"] = {
+                "review_downgrades_would_happen": reviewed_forbidden}
 
         # 3. 淘汰 30 天未更新的低效用模板
         now = datetime.now()
@@ -1898,6 +2236,45 @@ class ExperienceMemory:
 
         self._stats["evolutions"] += 1
         return result
+
+    # ── P2 (2026-11-05): 负面记忆复审闭环 ──────────────────
+
+    def list_pending_review(self) -> List[Dict]:
+        """列出待复审的禁令 (has_pending_review=True 或 soft 但曾有 hard 证据)。"""
+        return [d for d in self.data.get("forbidden_directions", [])
+                if d.get("has_pending_review")]
+
+    def resolve_review(self, direction_id: str, uphold: bool, note: str = "") -> bool:
+        """复审裁决 (对标 ExpeL 的 insight upvote/removed 范式)。
+
+        uphold=True:  维持禁令 → severity=hard, has_pending_review=False,
+                      冷却刷新 (now + REVIEW_COOLDOWN_DAYS)。
+        uphold=False: 翻案撤销 → severity=soft, has_pending_review=False,
+                      description 加 [REVOKED] 前缀, 记录 revoked_at 与理由。
+        返回: 是否找到并处理了该 direction_id。
+        """
+        for d in self.data.get("forbidden_directions", []):
+            if d.get("direction_id") != direction_id:
+                continue
+            _now = datetime.now()
+            d["updated_at"] = _now.isoformat()
+            if uphold:
+                d["severity"] = "hard"
+                d["has_pending_review"] = False
+                d["cooldown_until"] = (
+                    _now + timedelta(days=REVIEW_COOLDOWN_DAYS)).isoformat()
+            else:
+                d["severity"] = "soft"
+                d["has_pending_review"] = False
+                if not d.get("description", "").startswith("[REVOKED]"):
+                    d["description"] = f"[REVOKED] {d.get('description', '')}"
+                d["revoked_at"] = _now.isoformat()
+                d["revoked_note"] = note
+            self._log_event("review_resolution", {
+                "direction_id": direction_id, "uphold": uphold, "note": note})
+            self._save()
+            return True
+        return False
 
     # ── R: Retrieval — 上下文检索 ────────────────────────
 

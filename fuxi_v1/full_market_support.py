@@ -172,7 +172,59 @@ def load_grid_bundle(bundle):
     return load_score_grid(reference)
 
 
-def full_market_drift(reference,current,account_results=()):
+def split_grid_drift(grid,*,barriers=None,close=None,membership=None,lookback=20):
+    """Split score-grid drift into data availability, action barrier and listing age.
+
+    Rates take the grid membership cells as denominator.  ``factor_evaluability`` is
+    finite scores over membership (the old ``current_coverage``); every missing score
+    cell is attributed to exactly one cause: a lookback start earlier than the latest
+    barrier at that row (``row-lookback < barriers[row,j]``), a non-finite close one
+    lookback earlier (listed for less than one window), or an unexplained factor gap.
+    ``data_coverage`` is the share of membership cells with both the current and the
+    lookback close finite (the old data-missing reading of the drift).  Rates are
+    ``None`` when the matching snapshot array is unavailable.
+    """
+    from .columnar import ScoreGrid
+    require(isinstance(grid,ScoreGrid),'columnar drift scope required')
+    require(type(lookback) is int and lookback>0,'positive drift lookback required')
+    mask=grid.membership if membership is None else np.asarray(membership)
+    require(mask.dtype==bool and mask.shape==grid.matrix.shape,'drift membership must be a boolean grid')
+    mask=mask[grid.start:grid.end]
+    cells=int(mask.sum())
+    require(cells>0,'empty drift comparison')
+    values=grid.matrix[grid.start:grid.end]
+    finite=np.isfinite(values)
+    result={'membership_cells':cells,'factor_evaluability':int((mask & finite).sum())/cells}
+    if close is None:
+        return dict(result,data_coverage=None,blocked_by_action=None,
+                    prev_window_insufficient=None,other_missing=None)
+    close=np.asarray(close)
+    require(close.shape==grid.matrix.shape,'drift close must be a grid array')
+    rows=np.arange(grid.start,grid.end)
+    previous=rows-lookback
+    prior=np.full(values.shape,np.nan)
+    has_previous=previous>=0
+    prior[has_previous]=close[previous[has_previous]]
+    prior_finite=np.isfinite(prior)
+    data=mask & np.isfinite(close[grid.start:grid.end]) & prior_finite
+    result.update(data_coverage=int(data.sum())/cells)
+    if barriers is None:
+        return dict(result,blocked_by_action=None,prev_window_insufficient=None,other_missing=None)
+    barriers=np.asarray(barriers)
+    require(barriers.shape==grid.matrix.shape,'drift barriers must be a grid array')
+    missing=mask & ~finite
+    blocked=missing & (previous[:,None] < barriers[grid.start:grid.end])
+    insufficient=missing & ~blocked & ~prior_finite
+    other=missing & ~blocked & prior_finite
+    result.update(blocked_by_action=int(blocked.sum())/cells,
+                  prev_window_insufficient=int(insufficient.sum())/cells,
+                  other_missing=int(other.sum())/cells)
+    return result
+
+
+def full_market_drift(reference,current,account_results=(),*,barriers=None,close=None,membership=None,
+                      lookback=20,data_coverage=None,blocked_by_action=None,prev_window_insufficient=None):
+    """Columnar drift with split coverage; explicit masks/counts/ratios override arrays."""
     from .columnar import ScoreGrid
     require(isinstance(reference,ScoreGrid) and isinstance(current,ScoreGrid),'columnar drift scope required')
     def describe(grid):
@@ -184,10 +236,30 @@ def full_market_drift(reference,current,account_results=()):
         return len(found)/int(mask.sum()),float(np.mean(found)) if len(found) else None,\
             np.quantile(found,[.1,.5,.9]).tolist() if len(found) else None
     a,b=describe(reference),describe(current)
+    split=split_grid_drift(current,barriers=barriers,close=close,membership=membership,lookback=lookback)
+    cells=split['membership_cells']
+    member=current.membership[current.start:current.end]
+    def declared(value,field):
+        if value is None:return split[field]
+        array=np.asarray(value)
+        if array.ndim:
+            require(array.dtype==bool and array.shape==current.matrix.shape,
+                    'drift split mask must be a boolean grid')
+            return float((array[current.start:current.end] & member).sum())/cells
+        number=array.item()
+        if type(number) is int:
+            require(0<=number<=cells,'drift split count outside membership')
+            return number/cells
+        require(type(number) is float and 0<=number<=1,'drift split ratio must be in [0,1]')
+        return number
     unknown=sum(r['eval_status']!='valid' for r in account_results)
     return {'reference_coverage':a[0],'current_coverage':b[0],
             'mean_shift':b[1]-a[1] if a[1] is not None and b[1] is not None else None,
             'reference_quantiles':a[2],'current_quantiles':b[2],
+            'data_coverage':declared(data_coverage,'data_coverage'),
+            'factor_evaluability':split['factor_evaluability'],
+            'blocked_by_action':declared(blocked_by_action,'blocked_by_action'),
+            'prev_window_insufficient':declared(prev_window_insufficient,'prev_window_insufficient'),
             'account_unidentifiable':unknown,'automatic_historical_champion_switch':False,
             'recommended_action':'halt_new_orders_and_reconcile_if_active' if unknown else 'research_review'}
 

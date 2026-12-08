@@ -211,5 +211,27 @@ class SharedFeedbackTests(unittest.TestCase):
                 import_feedback(source['path'], root / 'changed.json', root)
 
 
+    def test_missing_source_files_are_revoked_not_fatal(self):
+        # P-20261107-001: 源文件缺失=源失效→静默跳过（query_feedback/native_context
+        # 不得抛 FileNotFoundError 击穿收尾 feedback 阶段；drift 仍是硬告警）。
+        with scratch_directory() as directory:
+            root = Path(directory)
+            source = source_fixture(root)
+            import_feedback(source['path'], root / 'import.json', root)
+            self.assertEqual(len(query_feedback(root, source['key'])), 1)
+            # 1) 绑定报告被清理（运行目录删除的治理场景）
+            (source['path'].parent / 'report.json').unlink()
+            self.assertEqual(query_feedback(root, source['key']), [])
+            self.assertEqual(native_context(root, source['key'])['memory_sources'], [])
+        with scratch_directory() as directory:
+            root = Path(directory)
+            source = source_fixture(root)
+            import_feedback(source['path'], root / 'import.json', root)
+            self.assertEqual(len(query_feedback(root, source['key'])), 1)
+            # 2) source_token 证据库被清理
+            (source['path'].parent / 'evidence.sqlite').unlink()
+            self.assertEqual(query_feedback(root, source['key']), [])
+
+
 if __name__ == '__main__':
     unittest.main()

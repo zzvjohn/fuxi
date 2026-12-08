@@ -5,11 +5,15 @@ from .contracts import require
 from .statistics import quantile
 
 
-def drift_report(reference, current, account_results=()):
+def drift_report(reference, current, account_results=(), *, barriers=None, close=None, membership=None,
+                 lookback=20, data_coverage=None, blocked_by_action=None, prev_window_insufficient=None):
     from .columnar import ScoreGrid
     if isinstance(reference, ScoreGrid):
         from .full_market_support import full_market_drift
-        return full_market_drift(reference, current, account_results)
+        return full_market_drift(reference, current, account_results, barriers=barriers, close=close,
+                                 membership=membership, lookback=lookback, data_coverage=data_coverage,
+                                 blocked_by_action=blocked_by_action,
+                                 prev_window_insufficient=prev_window_insufficient)
     a = [v for row in reference.values() for v in row.values() if v is not None]
     b = [v for row in current.values() for v in row.values() if v is not None]
     total_a, total_b = sum(map(len, reference.values())), sum(map(len, current.values()))
@@ -18,6 +22,8 @@ def drift_report(reference, current, account_results=()):
               "mean_shift": mean(b)-mean(a) if a and b else None,
               "reference_quantiles": [quantile(a, q) for q in (.1,.5,.9)] if a else None,
               "current_quantiles": [quantile(b, q) for q in (.1,.5,.9)] if b else None,
+              "data_coverage": None, "factor_evaluability": len(b)/total_b,
+              "blocked_by_action": None, "prev_window_insufficient": None,
               "account_unidentifiable": sum(r["eval_status"] != "valid" for r in account_results),
               "automatic_historical_champion_switch": False,
               "recommended_action": "research_review"}

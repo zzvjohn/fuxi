@@ -77,7 +77,8 @@ class AllATests(unittest.TestCase):
         target=target_weights({'688001.SH':1.},spec,prior=prior,frozen_prior=['600000.SH'])
         self.assertEqual(target['600000.SH'],.4)
         self.assertLessEqual(sum(target.values()),1.)
-        self.assertLessEqual(sum(abs(target.get(c,0)-prior.get(c,0)) for c in set(target)|set(prior)),.2+1e-12)
+        # P-20261030-002: turnover_budget 是换手轮次（one-way），L1 distance = 2×one-way。
+        self.assertLessEqual(sum(abs(target.get(c,0)-prior.get(c,0)) for c in set(target)|set(prior))/2,.2+1e-12)
 
     def test_all_entry_exclusions_hold_account_and_future_resolution_does_not_rewrite_decision(self):
         from fuxi_v1.online import daily_decision

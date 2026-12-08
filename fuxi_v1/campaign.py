@@ -496,7 +496,13 @@ class _PersistentPool:
         started, timeout, memory_mb = handle["started"], handle["timeout"], handle["memory_mb"]
         line, reason, cleanup = slot.wait_line(handle["request_index"], started)
         elapsed = time.monotonic() - started
-        if reason is None and cleanup is None and slot.guard is not None:
+        # Orphan cleanup only applies when the launcher itself has exited. In
+        # persistent-pool mode the launcher is alive by design, and on Windows a
+        # venv launcher stub spawns the real interpreter as its child -- treating
+        # that live child as an orphan killed the worker and lost the next queued
+        # job (deterministic last-candidate loss, 2026-11-07).
+        if (reason is None and cleanup is None and slot.guard is not None
+                and slot.process is not None and slot.process.poll() is not None):
             try:
                 if slot.guard.live_descendants():
                     reason = "worker_orphaned_process"
@@ -1464,6 +1470,19 @@ def run_campaign(input_path, output_root, *, rounds=5, candidates_per_round=3, m
                 if parallel_candidates or pool_mode:
                     if pool_mode:
                         handle = pool.spawn(job, directory/"attempts"/attempt)
+                        if len(pool.slots) == 1:
+                            # 2026-11-08: with a single persistent worker the
+                            # spawn-all round queues 3 extra jobs behind the
+                            # running one, while each job's timeout clock starts
+                            # at submit (wait_line: deadline = started + timeout).
+                            # Slow rounds 9/12/16 therefore killed all four
+                            # candidates at 850s even though only one was
+                            # running. A single-slot pool must submit and
+                            # collect one candidate at a time (true serial, the
+                            # documented daily-cycle constraint).
+                            output, process = pool.collect(handle)
+                            settle_candidate(candidate, attempt, experiment, output, process)
+                            continue
                     else:
                         handle = _worker_spawn(job, directory/"attempts"/attempt,
                                                timeout=config["worker_timeout"],
@@ -1586,10 +1605,13 @@ def run_campaign(input_path, output_root, *, rounds=5, candidates_per_round=3, m
             # the original single-horizon (h=5) path runs bit-identically.
             labels_by_horizon = None
             if horizon_adapt == "on" and results:
-                from .datasets import materialize_labels
-                labels_by_horizon = {
-                    h: Labels(materialize_labels(snapshot, payload["market"], horizon=h), snapshot)
-                    for h in (5, 10, 20)}
+                from .datasets import labels_at_horizon
+                # h=5 reuses the native columnar labels (bit-identical to the
+                # certified build); only h=10/20 are re-materialised, via the
+                # columnar-aware path so the columnar evaluation (values_at) runs.
+                labels_by_horizon = {5: labels,
+                                     10: labels_at_horizon(snapshot, payload["market"], 10),
+                                     20: labels_at_horizon(snapshot, payload["market"], 20)}
             final_admission = (canonical_final_admission(results, candidates_all, snapshot, labels,
                                                          payload["research_clock"], request, top_n=top_n,
                                                          labels_by_horizon=labels_by_horizon)
@@ -1605,6 +1627,8 @@ def run_campaign(input_path, output_root, *, rounds=5, candidates_per_round=3, m
         else:
             selected_before = {d:v for d,v in baseline_scores.items() if d <= request["calibration_end"]}
             selected_after = {d:v for d,v in baseline_scores.items() if d >= request["research_start"]}
+        drift_arrays = ({"barriers": snapshot.barriers, "close": snapshot.columns.get("close"),
+                         "membership": snapshot.membership} if full_options is not None else {})
         report = {"campaign_id": campaign_id, "mode": mode, "rounds": history, "candidate_results": results,
                   "unique_formula_count": len({r.get("formula_hash") for r in results if r.get("formula_hash")}),
                   "attempted_candidates": len(results), "engineering_errors": sum(r["eval_status"] == "error" for r in results),
@@ -1619,7 +1643,7 @@ def run_campaign(input_path, output_root, *, rounds=5, candidates_per_round=3, m
                   "capability_reward_count": len(database.effective_rewards("capability")),
                   "pareto_archive": pareto_archive(archive), "policy": policy, "input_hash": config["input_hash"],
                   "code_hashes": code, "environment": config["environment"], "recovered_attempts": recovered,
-                  "llm_calls": llm_calls, "drift": drift_report(selected_before, selected_after),
+                  "llm_calls": llm_calls, "drift": drift_report(selected_before, selected_after, **drift_arrays),
                   "raw_trials_and_viewings": {"candidate_facts": len(database.facts("candidate")), "decision_facts": len(database.facts("research_decision"))},
                   "multiple_search_diagnostics": holm({str(i)+":"+r["candidate_id"]:r.get("research_p_one_sided") for i,r in enumerate(results)},request["alpha"]) if results else {},
                   "multiple_search_interpretation": "adaptive historical search; diagnostic Holm table is not confirmatory error-control proof",

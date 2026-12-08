@@ -34,6 +34,9 @@ def main():
     ap.add_argument("--end", default="2025-12-31")
     ap.add_argument("--max-instruments", type=int, default=64)
     ap.add_argument("--horizon", type=int, default=5)
+    ap.add_argument("--universe", default="mainboard_hash",
+                    choices=["mainboard_hash", "liquidity_stratified"],
+                    help="mainboard_hash=旧 64 主板 hash 抽样；liquidity_stratified=四层流动性分层全市场")
     ap.add_argument("--raw", default="data/raw")
     ap.add_argument("--out", default=None)
     ap.add_argument("--dry-run", action="store_true")
@@ -44,6 +47,7 @@ def main():
     payload = local_market_input(
         raw_root, args.start, args.end,
         max_instruments=args.max_instruments, horizon=args.horizon,
+        universe_mode=args.universe,
     )
     snap = payload["snapshot"]
     sessions = snap["sessions"]
@@ -75,8 +79,9 @@ def main():
         print("[dry-run] not writing output")
         return
 
+    tag = "liquidity" if args.universe == "liquidity_stratified" else "native64"
     out_dir = Path(args.out) if args.out else ROOT / "data" / "fuxi_unified" / "snapshots" / \
-        f"native64_{args.start.replace('-', '')}_{args.end.replace('-', '')}"
+        f"{tag}_{args.start.replace('-', '')}_{args.end.replace('-', '')}"
     out_dir.mkdir(parents=True, exist_ok=True)
     out_path = out_dir / "campaign_input.json"
     with open(out_path, "w", encoding="utf-8") as f:

@@ -19,17 +19,18 @@ from fuxi_v1.evidence import EvidenceStore
 
 
 class BudgetToleranceTests(unittest.TestCase):
-    def test_default_worker_window_is_420(self):
-        self.assertEqual(worker_timeout_seconds({}), 420)
-        self.assertEqual(worker_timeout_seconds({"FUXI_V1_WORKER_TIMEOUT": "480"}), 480)
+    def test_default_worker_window_is_850(self):
+        self.assertEqual(worker_timeout_seconds({}), 850)
+        self.assertEqual(worker_timeout_seconds({"FUXI_V1_WORKER_TIMEOUT": "900"}), 900)
         self.assertEqual(worker_timeout_seconds({"FUXI_V1_WORKER_TIMEOUT": "5"}), 120)
-        self.assertEqual(budget_units(20, 4), 20 * 4 * 420 + 420)
+        self.assertEqual(budget_units(20, 4), 20 * 4 * 850 + 420)
 
     def test_jitter_is_not_an_overrun_but_a_real_breach_is(self):
         self.assertFalse(is_overrun(300.3, 300))
         self.assertFalse(is_overrun(300.0, 300))
         self.assertFalse(is_overrun(305.9, 300))
-        self.assertTrue(is_overrun(306.1, 300))
+        self.assertFalse(is_overrun(315.0, 300))
+        self.assertTrue(is_overrun(315.1, 300))
         self.assertTrue(is_overrun(420.0, 300))
         self.assertFalse(is_overrun(None, 300))
 
@@ -44,7 +45,7 @@ class BudgetToleranceTests(unittest.TestCase):
                     store.db.execute("SELECT status FROM campaigns WHERE id='jitter'").fetchone()[0],
                     "budget_overrun")
                 second = store.reserve("jitter", "e2", 300)  # must not raise
-                store.finish(second, "completed", 310.0, {"ok": 2})
+                store.finish(second, "completed", 320.0, {"ok": 2})
                 self.assertEqual(
                     store.db.execute("SELECT status FROM campaigns WHERE id='jitter'").fetchone()[0],
                     "budget_overrun")

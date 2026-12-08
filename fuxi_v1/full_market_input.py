@@ -50,6 +50,23 @@ def save_array(path, values):
             'dtype': values.dtype.str, 'shape': list(values.shape)}
 
 
+def certification_binding(certificate):
+    """Audit-channel projection of a derived certificate.
+
+    Mirrors the row-form binding in ``historical_adapter`` (``payload['audit']
+    ['data_certification']``): the flag *values*, never the flag objects.  The
+    binding records only what the declared-scope certificate may claim; it is
+    never fed back into ``snapshot.quality``.  RC-02 keeps the layers apart:
+    certificate = verifiability of the declared research scope; quality =
+    independent investment-grade assurance, which stays refused here.
+    """
+    return {'certification_hash': certificate['certification_hash'],
+            'flags': {name: flag['value'] for name, flag in certificate['flags'].items()},
+            'blocking_gaps': certificate['blocking_gaps'],
+            'residual_gaps': certificate['residual_gaps'],
+            'claim_scope': certificate['claim_scope']}
+
+
 def verify_catalog(root):
     """Verify the parent metadata binding of a declared derivative overlay."""
     root = Path(root).resolve()
@@ -393,6 +410,10 @@ def build_full_market_input(catalog_root, output, *, start='2024-01-02', end='20
                 'arrays': {'fields': {f: save_array(out / 'arrays' / ('field_' + f + '.npy'), arrays['columns'][f]) for f in FIELDS},
                            'barriers': save_array(out / 'arrays/barriers.npy', arrays['barriers']),
                            'membership': save_array(out / 'arrays/membership.npy', arrays['membership'])},
+                # RC-02: this is the independent investment-grade assurance layer and
+                # deliberately stays three False flags plus declared gaps.  The derived
+                # certificate is reported separately in audit['data_certification']; it
+                # certifies the declared research scope but never grants quality here.
                 'quality': {'pit_certified': False, 'universe_certified': False, 'account_events_certified': False,
                             'gaps': ['historical_revision_archive_unverified', 'name_announcement_times_daily_proxy',
                                      'corporate_actions_vendor_terms_not_holder_settlement_receipts',
@@ -519,6 +540,10 @@ def build_full_market_input(catalog_root, output, *, start='2024-01-02', end='20
     }
     market['market_hash'] = digest({k: v for k, v in market.items() if k != 'market_hash'})
     labels['evidence_namespace'] = market['market_hash']
+    # ---- RC-01: 证书派生之后，按行式审计通道把绑定写回 payload 的 audit，
+    #      与 historical_adapter.py:660-665 的 payload['audit']['data_certification']
+    #      同构；只投影声明口径的 flag 值，不回写 snapshot.quality（RC-02 分层）。----
+    audit['data_certification'] = certification_binding(cert)
     payload = {'schema_version': 'fuxi.campaign_input.1', 'snapshot': snapshot, 'labels': labels,
                'market': market, 'research_clock': sessions[-1] + 'T20:00:00+08:00', 'audit': audit,
                'certificate': cert}

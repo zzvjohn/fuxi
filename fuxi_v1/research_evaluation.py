@@ -92,6 +92,23 @@ def paired_accounts(candidate, baseline, request, *, enforce_absolute_excess=Fal
     return result
 
 
+def _e3_annotate(e3, **fields):
+    """把 E3 注解写进 metrics；metrics=None 时改写 diagnostics 并标记 guard。
+
+    2026-11-15：paired_accounts 在 data_insufficient（account_path_not_identifiable /
+    market_evidence_not_certified）分支不返回 metrics（None）。调用方原先无条件
+    写 e3["metrics"][...]，会抛 TypeError 让整条候选落进 engineering_errors。这里统一
+    兜底：不补数、不改判定，只把注解放到 diagnostics 并显式标记 `metrics_none_guard`。
+    """
+    target = e3.get("metrics")
+    if not isinstance(target, dict):
+        target = dict(e3.get("diagnostics") or {})
+        target.setdefault("metrics_none_guard", "2026-11-15: paired_accounts returned metrics=None")
+        e3["diagnostics"] = target
+    target.update(fields)
+    return target
+
+
 def signal_rank_correlation(left, right, snapshot, start, end):
     """Mean |daily cross-sectional rank correlation| between two score grids.
 
@@ -325,7 +342,43 @@ def _account_total_return(account):
     return perf["total_return"] if perf else None
 
 
-def evaluate_candidate(candidate, scores, baseline_scores, snapshot, labels, market, policy, clock, *, top_n=6, baseline_cache=None, pool_scores=(), industry_map=None, regime_by_session=None, cap_by_session=None):
+def _n_band_verdicts(spec, scores, control_scores, snapshot, market, request, *, enforce_excess):
+    """n 敏感性带：同一候选在 {n, 2n, 10n} 三个口径上重新判定一次。
+
+    只改 ``top_n``，其余 spec 字段保持声明值。``max_weight`` 有个坑必须处理：声明式等权时
+    它是 ``1/top_n``，n 变了必须同步，否则 n=60 仍被 1/6 的单票上限压住，gross 只剩 1/6，
+    比较的是两个不同仓位水平的账户；若声明值本身小于 ``1/n``（真实 mandate 约束），则保留
+    声明值不动。判定沿用 ``paired_accounts``，与主口径同一套推断。
+
+    成本：每多一个 n 就是候选 + 基准两次账户回放，故默认关闭（``FUXI_TOP_N_BAND=off``）。
+    """
+    from .holdings import band
+    execution = digest(market["execution"])
+    start, end = request["research_start"], request["research_end"]
+    base_n = spec["top_n"]
+    equal_weight = abs(spec["max_weight"] - min(1.0, 1.0 / base_n)) < 1e-12
+    rows = []
+    for n in band(base_n):
+        spec_n = dict(spec, top_n=n,
+                      max_weight=(min(1.0, 1.0 / n) if equal_weight else spec["max_weight"]))
+        ir = compile_strategy(spec_n, scores, snapshot, execution)
+        account = run_account(ir, market, start=start, end=end)
+        base_ir = compile_strategy(dict(spec_n, candidate_id="band_baseline_" + str(n)),
+                                   control_scores, snapshot, execution)
+        base_account = run_account(base_ir, market, start=start, end=end)
+        event = paired_accounts(account, base_account, request, enforce_absolute_excess=enforce_excess)
+        rows.append({"n": n, "decision": event["decision"], "eval_status": event["eval_status"],
+                     "reason_code": event["reason_code"],
+                     "total_return": _account_total_return(account),
+                     "paired_increment": (event.get("metrics") or {}).get("paired_increment")})
+    verdicts = {row["decision"] for row in rows if row["eval_status"] == "valid"}
+    stable = len(verdicts) == 1
+    return {"base_n": base_n, "multiples": list(band(base_n)), "rows": rows,
+            "stable": stable, "verdicts": sorted(verdicts),
+            "reason_code": "top_n_band_stable" if stable else "top_n_band_unstable"}
+
+
+def evaluate_candidate(candidate, scores, baseline_scores, snapshot, labels, market, policy, clock, *, top_n=6, baseline_cache=None, pool_scores=(), industry_map=None, regime_by_session=None, cap_by_session=None, holdings_registration=None):
     request = policy["request"]
     start, end = request["research_start"], request["research_end"]
     selected = {d: v for d, v in scores.items() if start <= d <= end}
@@ -370,6 +423,12 @@ def evaluate_candidate(candidate, scores, baseline_scores, snapshot, labels, mar
         block_length=request["block_length"], alpha=request["alpha"],
         replicates=request["bootstrap_replicates"]))
     e1["diagnostics"]["monotonicity"] = monotonicity  # note-only，不影响 decision
+    # top-N 宽度诊断（note-only，2026-11-01 内嵌）：N 扫描不再作为独立研究，
+    # 每个新因子入库自动获得 top-N 曲线 + N* + 三档宽度建议（A/B/C），供 JQ
+    # 模板 TOP_N 参数化。与 monotonicity 同属形状诊断、不设硬门槛。
+    from .monotonicity import topn_curve
+    topn = topn_curve(scores, snapshot, labels, clock, start, end)
+    e1["diagnostics"]["topn_curve"] = topn  # note-only，不影响 decision
     # 稳健性因子备注（note-only，不参与 pass/reject）：行业/市场状态/市值适用性，
     # 供多因子合成阶段做条件化限制。行业映射缺省时 best-effort 加载申万映射
     # （缺失则如实标注 unavailable），regime 标签需外部提供。
@@ -388,6 +447,7 @@ def evaluate_candidate(candidate, scores, baseline_scores, snapshot, labels, mar
                                        industry_map=industry_map, regime_by_session=regime_by_session,
                                        cap_by_session=cap_by_session)
     factor_notes["monotonicity"] = monotonicity  # note-only 形状诊断，与 regime/cap/industry 并列
+    factor_notes["topn_curve"] = topn  # note-only 宽度诊断（A/B/C 三档），供 JQ TOP_N 参数化
     # 落地3：裸字段水平暴露标注（raw field leaf = size/价格暴露，非可交易 alpha）。
     # note-only 诊断，录取门控在 acceptance 层（raw_level_exposure_cannot_grant_alpha）。
     from .e3_baseline import raw_level_exposure
@@ -449,8 +509,12 @@ def evaluate_candidate(candidate, scores, baseline_scores, snapshot, labels, mar
         baseline_account = run_account(baseline_ir, market, start=start, end=end)
         e3 = paired_accounts(candidate_account, baseline_account, request,
                              enforce_absolute_excess=enforce_excess)
-        e3["metrics"]["baseline_kind"] = "same_archetype_matched_control"
-        e3["metrics"]["matched_control_archetype"] = archetype
+        # 2026-11-15 (P-20261115-00x)：paired_accounts 在 data_insufficient 分支
+        # （account_path_not_identifiable / market_evidence_not_certified）返回 metrics=None；
+        # 原实现直接写 e3["metrics"][...] 会抛 TypeError 让整条候选进 engineering_errors。
+        # 这里改为：有 metrics 写 metrics，否则写 diagnostics 并显式标记 guard（不补数、不改判定）。
+        _e3_annotate(e3, baseline_kind="same_archetype_matched_control",
+                     matched_control_archetype=archetype)
     else:
         # Tier2：空 archetype → 随机零分布分位（无偏 placebo 参照）。
         null_returns = null_distribution_returns(snapshot, market, request, top_n=top_n,
@@ -481,10 +545,53 @@ def evaluate_candidate(candidate, scores, baseline_scores, snapshot, labels, mar
         baseline_spec = dict(spec, candidate_id="frozen_baseline_" + digest(baseline_scores))
         baseline_ir = compile_strategy(baseline_spec, baseline_scores, snapshot, digest(market["execution"]))
         baseline_account = run_account(baseline_ir, market, start=start, end=end)
-        e3["metrics"]["baseline_fallback"] = "legacy_momentum_straw_man"
+        _e3_annotate(e3, baseline_fallback="legacy_momentum_straw_man")
 
     # 落地4：纯因子组合收益快照（E1 IC 与 E3 账户之间的断层诊断）。
-    e3["metrics"]["candidate_pure_factor_total_return"] = _account_total_return(candidate_account)
+    _e3_annotate(e3, candidate_pure_factor_total_return=_account_total_return(candidate_account))
+
+    # ── top_n 登记 + 选择可识别性（P-20261031-005）
+    # 2026-10-31：top_n 从「自由参数」降级为「登记参数」。池级登记值由 B1 容量 + B3 检出
+    # 两条不读收益的约束算得（fuxi_v1/holdings.py），全候选共用、冻结、带 hash；B2 并列
+    # 分辨率是候选级量，留在这里逐候选判。默认 note：只记录不改判定。
+    from . import holdings as holdings_module
+    protocol = holdings_module.protocol_mode()
+    registration_check = None
+    if protocol != "off":
+        registration = holdings_registration
+        if registration is None:
+            registration = holdings_module.env_registration()
+        registration_check = holdings_module.note(top_n, registration)
+        if registration_check is not None:
+            e3["diagnostics"]["holdings_registration"] = registration_check
+    identifiability = None
+    if selected:
+        identifiability = holdings_module.measure_series(selected, top_n)
+        identifiability["expanded"] = identifiability["max_holdings"] > top_n
+        e3["diagnostics"]["selection_identifiability"] = identifiability
+    band = None
+    band_mode = holdings_module.band_mode()
+    band_cost_note = None
+    if band_mode != "off":
+        if control_scores is None:
+            band_cost_note = "null_tier_band_not_run"   # 零分布档每换一个 n 要重算整组 placebo
+        elif e3["eval_status"] != "valid":
+            band_cost_note = "band_not_run_on_nonvalid_account"
+        else:
+            band = _n_band_verdicts(spec, scores, control_scores, snapshot, market, request,
+                                    enforce_excess=enforce_excess)
+            e3["diagnostics"]["top_n_band"] = band
+    if band_cost_note is not None:
+        e3["diagnostics"]["top_n_band"] = {"mode": band_mode, "skipped": band_cost_note}
+    if protocol == "enforce" and e3["eval_status"] == "valid" \
+            and snapshot.payload.get("exposure") != "synthetic":
+        problems = holdings_module.protocol_problems(registration_check, identifiability,
+                                                     band, band_mode)
+        if problems:
+            e3["diagnostics"]["top_n_protocol"] = {"problems": problems, "enforced": True}
+            if e3["decision"] == "pass":
+                e3["decision"], e3["reject_class"] = "reject", "protocol"
+                e3["reason_code"] = problems[0]
 
     if snapshot.payload["exposure"] == "synthetic":
         e3["economic_reward_eligible"] = False

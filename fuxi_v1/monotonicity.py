@@ -212,3 +212,84 @@ def monotonicity_note(diag, *, min_sessions=MONOTONICITY_DEFAULTS["min_sessions"
         note["mean_adjacent_monotonic_fraction"] = diag["mean_adjacent_monotonic_fraction"]
     note["diagnostics"] = diag
     return note
+
+
+TOPN_CURVE_DEFAULTS = {
+    "n_grid": [5, 10, 20, 50, 100, 200, 500, 1000, -1],  # -1 = 全部有效截面（全池代理）
+    "min_sessions": 2,
+    "min_cross_section": 15,
+}
+
+
+def topn_curve(scores, snapshot, labels, clock, start, end, *,
+               n_grid=TOPN_CURVE_DEFAULTS["n_grid"],
+               min_cross_section=TOPN_CURVE_DEFAULTS["min_cross_section"]):
+    """top-N 等权组合代理收益曲线（note-only 诊断，fuxi.topn_curve.1）。
+
+    定位（2026-11-01 拍板）：N 扫描不应该是每个新因子的独立研究。把它内嵌为
+    E1 诊断：新因子入库时自动获得 top-N 曲线、N*（曲线 argmax）与三档宽度建议，
+    供 JQ 模板 TOP_N 参数化。与 monotonicity 同属"形状诊断、不设硬门槛"。
+
+    口径：与 monotonicity 同 label/clock/窗口（E1 认证 h=5 口径）。每 session 按
+    score 降序取 top min(N,n) 只的 label 均值，跨 session 平均。三档判定：
+      * C 头部有毒：top5 均值 < 全池均值，或 N*>=500，或全池即最优 →
+        不做 top 纯多头（N>=500 整组持有或放弃该形态）；
+      * A 头部集中：N*<=20 → 小宽度；
+      * B 缓降/驼峰：20<N*<500 → 中等宽度。
+    loss_n20_excess_fraction：N=20 相对 N* 的超额损失率（超额=相对全池均值），
+    用于量化"20 默认值"的代价。
+    """
+    clock = timestamp(clock) if isinstance(clock, str) else clock
+    if snapshot.payload.get("schema_version") == "fuxi.columnar_snapshot.1":
+        days = _columnar_days(scores, snapshot, labels, clock, start, end, min_cross_section)
+    else:
+        days = _legacy_days(scores, snapshot, labels, clock, start, end, min_cross_section)
+
+    import numpy as np
+    acc = {str(n): 0.0 for n in n_grid}
+    n_used = 0
+    for day, xs, ys, n in days:
+        xv, yv = np.asarray(xs), np.asarray(ys)
+        order = np.argsort(xv, kind="stable")[::-1]
+        for N in n_grid:
+            k = n if N == -1 else min(N, n)
+            acc[str(N)] += float(np.mean(yv[order[:k]]))
+        n_used += 1
+
+    topn = {str(n): acc[str(n)] / n_used for n in n_grid} if n_used else {}
+    pool_mean = topn.get("-1", None)
+    n_star = None
+    if pool_mean is not None and topn:
+        cand = [(int(k), v) for k, v in topn.items()]
+        n_star, _ = max(cand, key=lambda t: t[1])
+
+    tier, reason, loss_n20 = None, None, None
+    if n_used >= TOPN_CURVE_DEFAULTS["min_sessions"] and n_star is not None and pool_mean is not None:
+        top5 = topn.get("5", None)
+        exc_star = topn.get(str(n_star), pool_mean) - pool_mean
+        exc_20 = topn.get("20", 0.0) - pool_mean
+        loss_n20 = (1.0 - exc_20 / exc_star) if exc_star > 0 else None
+        if top5 is not None and top5 < pool_mean:
+            tier, reason = "C", "top5_below_pool_mean_head_toxic"
+        elif n_star == -1:
+            tier, reason = "C", "full_pool_optimal_no_head_alpha"
+        elif n_star <= 20:
+            tier, reason = "A", "head_concentrated_n_star_le_20"
+        elif n_star < 500:
+            tier, reason = "B", "gentle_decay_or_hump_n_star_20_to_500"
+        else:
+            tier, reason = "C", "n_star_ge_500_head_alpha_spread_thin"
+
+    return {
+        "schema_version": "fuxi.topn_curve.1",
+        "purpose": "note_only_not_gate",
+        "n_sessions": n_used,
+        "n_grid": [int(n) if n != -1 else "all" for n in n_grid],
+        "min_cross_section": min_cross_section,
+        "topn": {k: v for k, v in topn.items()},
+        "pool_mean": pool_mean,
+        "n_star": n_star,
+        "tier": tier,
+        "tier_reason": reason,
+        "loss_n20_excess_fraction": loss_n20,
+    }

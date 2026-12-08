@@ -23,9 +23,9 @@ MANUAL = {'single_writer_confirmed': True, 'current_mode': 'controlled_manual',
 BOUNDED = {'single_writer_confirmed': True, 'current_mode': 'bounded_research',
            'autonomous_writes_enabled': True, 'bounded_research': {
     'allowed_actions': sorted(SAFE_AUTOMATIC_ACTIONS),
-    # max_worker_seconds 须 >= budgets.worker_timeout_seconds()（DEFAULT=800，10-28 从 600
-    # 提到 800），否则 validate_native_budget 的「资源预留不超预算上限」恒拒绝自动 campaign。
-    'budgets': {'max_rounds': 3, 'max_candidates': 6, 'max_worker_seconds': 800,
+    # max_worker_seconds 须 >= budgets.worker_timeout_seconds()（DEFAULT=850，11-08 从 800
+    # 提到 850，10-28 从 600 提到 800），否则 validate_native_budget 的「资源预留不超预算上限」恒拒绝自动 campaign。
+    'budgets': {'max_rounds': 3, 'max_candidates': 6, 'max_worker_seconds': 850,
                'max_total_seconds': 6000, 'max_memory_mb': 2048, 'max_external_requests': 0,
                'max_llm_calls': 0, 'max_output_tokens': 0},
     'authorization': {'authorized': True, 'source': 'isolated fixture authorization',

@@ -273,9 +273,16 @@ time.sleep(0.3)
 
 results = {}
 
-# 交易日历
+# 交易日历（2026-11-08：上游瞬态返回空/缺 cal_date 列时不得 KeyError 崩整个 stage0）
 cal = safe_call(pro.trade_cal, exchange='SSE', start_date='20260701', end_date=TODAY, is_open='1')
-cal_dates = sorted(cal['cal_date'].astype(str).unique()) if cal is not None else []
+cal_cols = getattr(cal, 'columns', None)
+if cal is not None and cal_cols is not None and 'cal_date' in cal_cols:
+    cal_dates = sorted(cal['cal_date'].astype(str).unique())
+else:
+    cal_dates = []
+    print(f"\n⚠️ 交易日历返回异常（rows={0 if cal is None else len(cal)}；"
+          f"columns={'missing' if cal is not None and (cal_cols is None or 'cal_date' not in cal_cols) else 'ok'}）"
+          f"→ 按无新交易日继续，不中断本次更新", flush=True)
 print(f"\n📅 近期交易日: {cal_dates}", flush=True)
 
 # ============================================================

@@ -9,7 +9,7 @@ import hashlib
 from .contracts import load_json, require, digest, timestamp
 from .artifacts import verify
 from .acceptance import AcceptanceService, ReleaseService
-from .execution import reconcile_rows
+from .execution import reconcile_jq_parity
 from .policy import register_confirmatory_protocol
 
 
@@ -108,7 +108,7 @@ def operate(store, action, spec):
         require(research["ir_hash"] == spec["ir_hash"],"JQ research/IR mismatch")
         required = {"signal", "target_weights", "orders", "holdings", "cash", "receivables", "nav"}
         require(required <= set(spec["fields"]),"signal/order/account parity fields required")
-        result = reconcile_rows(spec["expected_rows"],spec["observed_rows"],spec["fields"],spec.get("tolerance",1e-8))
+        result = reconcile_jq_parity(spec["expected_rows"],spec["observed_rows"],spec["fields"],spec.get("tolerance",1e-8))
         evidence_id = store.append("jq_parity_comparison",{**result,**review,"jq_run_id":spec["jq_run_id"]})
         body = {**result,**review,"ir_hash":spec["ir_hash"],"observed_on_jq":True,
                 "research_receipt":spec["research_receipt"],"evidence_id":evidence_id,"jq_run_id":spec["jq_run_id"]}

@@ -53,5 +53,62 @@ class RealIndexTests(unittest.TestCase):
             self.assertAlmostEqual(block["candidate_total_return"], 0.005, places=6)
 
 
+class NullReferenceIdentityTests(unittest.TestCase):
+    """P-20261031-004：零分布的 key 必须含引擎版本。
+
+    2026-10-31 实证：v2.5 去掉 tick 单向量化后，0.4375 分位的候选翻到 0.6875。
+    如果 key 只认 snapshot/market，缓存命中就会把旧引擎算出的零分布当成新引擎的参照，
+    E3 的 null floor 会静默拿两代引擎的账户比绝对收益。
+    """
+
+    def _key(self, **kw):
+        from types import SimpleNamespace
+        from fuxi_v1.e3_baseline import null_key
+        request = {"research_start": "2024-05-17", "research_end": "2025-12-31"}
+        snapshot = SimpleNamespace(hash="snap")
+        return null_key(snapshot, {"execution": {"slippage_bps": 5}}, request,
+                        top_n=6, rebalance_sessions=5, **kw)
+
+    def test_engine_version_is_part_of_the_identity(self):
+        self.assertNotEqual(self._key(engine="2.5.0"), self._key(engine="2.6.0"))
+
+    def test_same_engine_and_axes_are_stable(self):
+        self.assertEqual(self._key(engine="2.6.0"), self._key(engine="2.6.0"))
+
+    def test_execution_spec_is_part_of_the_identity(self):
+        from types import SimpleNamespace
+        from fuxi_v1.e3_baseline import null_key
+        request = {"research_start": "2024-05-17", "research_end": "2025-12-31"}
+        base = null_key(SimpleNamespace(hash="snap"), {"execution": {"slippage_bps": 5}}, request,
+                        top_n=6, rebalance_sessions=5, engine="2.6.0")
+        other = null_key(SimpleNamespace(hash="snap"), {"execution": {"slippage_bps": 10}}, request,
+                         top_n=6, rebalance_sessions=5, engine="2.6.0")
+        self.assertNotEqual(base, other)
+
+
+class TieExpansionTests(unittest.TestCase):
+    """P-20261031-004：并列平台是选择可识别性的直接判据，必须可被测量。"""
+
+    def test_continuous_scores_select_exactly_top_n(self):
+        from fuxi_v1.e3_baseline import tie_expansion
+        scores = {f"S{i:03d}": 1.0 - i / 1000 for i in range(200)}
+        self.assertEqual(tie_expansion(scores, 6), 6)
+
+    def test_plateau_at_the_cutoff_expands_the_book(self):
+        from fuxi_v1.e3_baseline import tie_expansion
+        scores = {f"S{i:03d}": 0.0 for i in range(128)}
+        scores.update({f"T{i:03d}": -1.0 for i in range(20)})
+        self.assertEqual(tie_expansion(scores, 6), 128)
+
+    def test_none_scores_are_not_ranked(self):
+        from fuxi_v1.e3_baseline import tie_expansion
+        scores = {"A": 3.0, "B": None, "C": 2.0, "D": 1.0}
+        self.assertEqual(tie_expansion(scores, 2), 2)
+
+    def test_fewer_names_than_top_n_returns_available(self):
+        from fuxi_v1.e3_baseline import tie_expansion
+        self.assertEqual(tie_expansion({"A": 1.0, "B": 2.0}, 6), 2)
+
+
 if __name__ == "__main__":
     unittest.main()
